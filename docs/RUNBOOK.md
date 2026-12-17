@@ -1,0 +1,248 @@
+# RUNBOOK — деплой AI Dev Orchestrator на VPS (Docker Compose + Caddy/Nginx)
+
+> Окружение: Ubuntu 22.04/24.04 LTS, Docker Engine 24+ с плагином Compose v2 (команда `docker compose`),
+> домен с A-записью на IP VPS (примеры: `dashboard.example.com` и `api.example.com`).
+> Артефакты деплоя: `Dockerfile.api`, `web/Dockerfile`, `docker-compose.yml`, корневой `.dockerignore`.
+> Контракт API: `docs/api_spec.md`; результаты аудита: `docs/SECURITY_AUDIT.md`.
+
+## 0. Что разворачивается
+
+| Сервис | Образ | Порт на хосте | Назначение |
+|---|---|---|---|
+| `api` | `Dockerfile.api` (`python:3.12-slim`, пользователь `appuser`) | `127.0.0.1:8000` | FastAPI + uvicorn: `/api/v1/*`, пробы `/healthz`, `/readyz` |
+| `web` | `web/Dockerfile` (`node:20-alpine`, multi-stage, пользователь `nextjs`) | `127.0.0.1:3000` | Next.js 15 dashboard (standalone-вывод) |
+| reverse-proxy | Caddy или Nginx (на хосте) | `80`, `443` | HTTPS-терминация, HSTS/CSP, проксирование на loopback |
+
+Оба контейнера слушают только `127.0.0.1`: из интернета доступен лишь reverse-proxy с HTTPS.
+Политика перезапуска — `restart: unless-stopped`, включены `no-new-privileges: true` и `cap_drop: ALL`.
+
+## 1. Подготовка VPS (однократно)
+
+```bash
+# Docker Engine + Compose plugin (официальный скрипт Docker)
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker "$USER" && newgrp docker
+docker compose version
+
+# Файрвол: наружу только SSH и HTTP/HTTPS
+sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw enable
+```
+
+PostgreSQL (порт 5432) **не** публикуется в интернет: в фаервуоле облака/`ufw`
+разрешите 5432 только с IP VPS. Роли `navigator_worker` должны быть применены
+миграции `db/migrations/001_init_schema.sql` и `002_tighten_worker_grants.sql`.
+
+## 2. Код и секреты (`.env`)
+
+```bash
+sudo mkdir -p /opt/ai-dev-orchestrator && sudo chown "$USER" /opt/ai-dev-orchestrator
+git clone <URL-репозитория> /opt/ai-dev-orchestrator
+cd /opt/ai-dev-orchestrator
+
+cp .env.example .env
+chmod 600 .env
+openssl rand -hex 32   # сгенерировать значение для API_ACCESS_KEY
+nano .env
+```
+
+Минимально необходимые переменные в `.env`:
+
+| Переменная | Пример | Комментарий |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://navigator_worker:<pass>@<host>:5432/ai_dev_orchestrator` | роль `navigator_worker` + RLS |
+| `ENV_DEEPSEEK_API_KEY` | `sk-...` | ключ LLM для AI-фичи |
+| `API_ACCESS_KEY` | `openssl rand -hex 32` | включает защиту `X-API-Key` для `/api/v1/*`; пусто = открытый режим |
+| `NEXT_PUBLIC_API_URL` | `https://api.example.com` | адрес API «снаружи» (инлайнится в сборку `web`) |
+| `ENV_MODE` | `production` | `services.api.environment` в compose всё равно форсирует `production` |
+
+`docker-compose.yml` читает `.env` двумя способами: `env_file` для `api`
+(секреты не вшиваются в образ) и подстановка `${API_ACCESS_KEY}` в build-аргумент
+`NEXT_PUBLIC_API_KEY` для `web` — ключ доступа к дашборду и к API всегда один.
+Сервис `web` намеренно **не** получает `.env`: фронтенду не нужны DSN и ключ LLM.
+
+## 3. Сборка и запуск
+
+```bash
+cd /opt/ai-dev-orchestrator
+docker compose build --pull
+docker compose up -d
+docker compose ps          # api и web должны быть healthy
+docker compose logs -f api # Ctrl+C для выхода
+```
+
+Ожидаемо в логах `api`: `[api] PostgreSQL подключена: <host>:5432/ai_dev_orchestrator`,
+`[api] LLM провайдер deepseek ...`. Если БД недоступна — сервис поднимется, но
+`/readyz` вернёт `503`, а ручки данных — `503 db_unavailable` (см. §6).
+
+## 4. Reverse-proxy с HTTPS
+
+### Вариант A — Caddy (рекомендуется, сертификат Let's Encrypt автоматически)
+
+```caddyfile
+# /etc/caddy/Caddyfile
+dashboard.example.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+    reverse_proxy 127.0.0.1:3000
+}
+
+api.example.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+    request_body {
+        max_size 1MB
+    }
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+```bash
+sudo systemctl reload caddy
+```
+
+### Вариант B — Nginx + certbot
+
+```nginx
+# /etc/nginx/sites-available/ai-dev-orchestrator
+server {
+    listen 443 ssl http2;
+    server_name dashboard.example.com;
+    ssl_certificate     /etc/letsencrypt/live/dashboard.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dashboard.example.com/privkey.pem;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    location / { proxy_pass http://127.0.0.1:3000; proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme; }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name api.example.com;
+    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+    client_max_body_size 1m;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    location / { proxy_pass http://127.0.0.1:8000; proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme; }
+}
+```
+
+```bash
+sudo ln -s /etc/nginx/sites-available/ai-dev-orchestrator /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d dashboard.example.com -d api.example.com
+```
+
+## 5. Смоук-проверка после релиза
+
+Выполнять на VPS сразу после `docker compose up -d` (и после каждого обновления):
+
+```bash
+export API_ACCESS_KEY="$(grep -E '^API_ACCESS_KEY=' .env | cut -d= -f2-)"
+
+# 1) Liveness: процесс жив, БД не трогает → 200 {"status":"ok"}
+curl -fsS http://127.0.0.1:8000/healthz
+
+# 2) Readiness: реальный SELECT 1 → 200 {"status":"ok"} (при упавшей БД — 503 db_unavailable)
+curl -fsS http://127.0.0.1:8000/readyz
+
+# 3) Главная страница дашборда → HTTP 200
+curl -fsS -o /dev/null -w "web / -> %{http_code}\n" http://127.0.0.1:3000/
+
+# 4) Публичные /docs отключены в production → 404 (в dev-режиме были бы 200)
+curl -s -o /dev/null -w "api /docs -> %{http_code}\n" http://127.0.0.1:8000/docs
+
+# 5) API без ключа → 401 unauthorized; с ключом → 200
+curl -s -o /dev/null -w "api no-key -> %{http_code}\n" http://127.0.0.1:8000/api/v1/health
+curl -fsS -H "X-API-Key: ${API_ACCESS_KEY}" http://127.0.0.1:8000/api/v1/health
+
+# 6) Сводка дашборда через API (реальные данные PostgreSQL)
+curl -fsS -H "X-API-Key: ${API_ACCESS_KEY}" http://127.0.0.1:8000/api/v1/dashboard/summary | head -c 300
+
+# 7) Проверка HTTPS-контура через reverse-proxy
+curl -fsS -o /dev/null -w "https dashboard -> %{http_code}\n" https://dashboard.example.com/
+curl -fsS -o /dev/null -w "https healthz   -> %{http_code}\n" https://api.example.com/healthz
+```
+
+Чек-лист приёмки релиза:
+
+| Проверка | Ожидаемо |
+|---|---|
+| `GET /healthz` | `200 {"status":"ok"}` |
+| `GET /readyz` | `200 {"status":"ok"}`; при недоступной БД — `503 {"detail":{"code":"db_unavailable",...}}` |
+| Главная страница `web` | `200`, дашборд рисует Bento-карточки, баннера `API offline` / `config-error` нет |
+| `GET /docs`, `/redoc`, `/openapi.json` | `404` (`ENV_MODE=production`) |
+| `/api/v1/*` без `X-API-Key` (если `API_ACCESS_KEY` задан) | `401 {"detail":{"code":"unauthorized",...}}` |
+| `/api/v1/*` с корректным `X-API-Key` | `200` |
+| Ответы API | есть `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` |
+
+## 6. Обновление релиза (rolling update на одном хосте)
+
+```bash
+cd /opt/ai-dev-orchestrator
+git fetch --prune && git log --oneline -1 origin/main
+# закрепить текущие образы как точку отката (см. §7)
+docker image tag ai-dev-orchestrator-api:latest ai-dev-orchestrator-api:rollback
+docker image tag ai-dev-orchestrator-web:latest ai-dev-orchestrator-web:rollback
+
+git pull --ff-only
+docker compose build --pull
+docker compose up -d
+docker compose ps
+# повторить смоук-проверку из §5
+```
+
+Простой в момент пересоздания контейнеров — секунды (uvicorn и Next.js стартуют
+быстро); пробы `/healthz`/`/readyz` и `HEALTHCHECK` не пустят трафик в нездоровый
+контейнер при использовании оркестратора.
+
+## 7. Быстрый откат
+
+### Вариант A — на предыдущий коммит
+
+```bash
+cd /opt/ai-dev-orchestrator
+git log --oneline -5                 # найти SHA стабильного релиза
+git checkout <PREVIOUS_SHA>
+docker compose build --pull
+docker compose up -d
+# смоук-проверка из §5
+```
+
+После проверки вернуться на ветку: `git checkout main && git pull --ff-only`.
+
+### Вариант B — на предыдущий образ (без пересборки, ~10 секунд)
+
+```bash
+cd /opt/ai-dev-orchestrator
+docker image tag ai-dev-orchestrator-api:rollback ai-dev-orchestrator-api:latest
+docker image tag ai-dev-orchestrator-web:rollback ai-dev-orchestrator-web:latest
+docker compose up -d --no-build
+docker compose ps
+```
+
+Откатить только бэкенд или только фронтенд: перетегировать один образ.
+Миграции БД аддитивные (`db/migrations/001`, `002`), поэтому откат кода не требует
+отката схемы.
+
+## 8. Диагностика
+
+| Симптом | Где смотреть | Действие |
+|---|---|---|
+| `web` unhealthy, страница 502 | `docker compose logs web` | проверить `ORCHESTRATOR_CONFIG_PATH` и наличие `/app/config/orchestrator.json` |
+| `api` unhealthy | `docker compose logs api` | искать стек при старте: битый `.env`, нет пакета, занят порт |
+| `/readyz` → 503 `db_unavailable` | `docker compose logs api` | проверить `DATABASE_URL`, доступность PostgreSQL и `pg_hba.conf` |
+| `/api/v1/*` → 401 | — | запрос без `X-API-Key`; сверить `API_ACCESS_KEY` в `.env` и `NEXT_PUBLIC_API_KEY` при сборке `web` |
+| Дашборд показывает «API offline» | `docker compose logs web` | `NEXT_PUBLIC_API_URL` должен быть публичным HTTPS-адресом API; пересобрать `web` |
+| 404 на `/docs` в production | — | ожидаемое поведение; для отладки временно переопределить `ENV_MODE=development` локально |
+
+Логи ограничены ротацией (`json-file`, 10 МБ × 3 файла на сервис) — см. `docker-compose.yml`.

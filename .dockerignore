@@ -1,0 +1,48 @@
+# Контекст сборки Docker-образов — корень репозитория (Dockerfile.api и web/Dockerfile).
+# Секреты, история git, тесты и локальные артефакты в образ не попадают.
+.git
+.gitignore
+
+# Секреты (в контейнер передаются через env_file: .env, а не копированием)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+
+# Python-окружение и кэши
+.venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+
+# Frontend-артефакты (собираются внутри образа)
+node_modules
+**/node_modules
+.next
+**/.next
+*.tsbuildinfo
+next-env.d.ts
+
+# Тесты не нужны в Production-образе
+tests
+
+# Логи и локальные отладочные артефакты
+*.log
+**/*.log
+tmp-*
+
+# Проекты вне рантайма API/UI
+.planning
+.claude
+.vscode
+.gsd-staging
+.gsd-profile
+build
+golden
+scripts
+skills
+src
+core

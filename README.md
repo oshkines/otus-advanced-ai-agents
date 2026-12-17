@@ -22,7 +22,7 @@
   - Настроена выделенная роль `navigator_worker` по принципу наименьших привилегий (`002_tighten_worker_grants.sql`) и политики **Row-Level Security (RLS)** — воркер имеет доступ строго к активным почтовым ящикам (`is_active = TRUE`), а критические таблицы защищены от удаления. Все политики проверены серией из 27 негативных SQL-тестов (`ERROR 42501`).
 - **REST API и TDD-покрытие (`docs/api_spec.md`, `api/main.py`, `tests/test_api_tdd.py`):**
   - Реализованы эндпоинты сводки дашборда (`/api/v1/dashboard/summary`), синхронизации и чтения папок IMAP (`/api/v1/mail/folders` — подтянуты реальные 19 папок ящика `oshkines@mail.ru`), CRUD для вакансий и билетов РЖД, а также настроен CORS.
-  - Написан и пройден набор из **31 автотеста** на `pytest` + `httpx.AsyncClient` (`exit code 0`).
+  - Написан и пройден набор из **60 автотестов** на `pytest` + `httpx.AsyncClient` (`exit code 0`): 33 TDD-сценария (`tests/test_api_tdd.py`) + 27 тестов слепых зон (`tests/test_blind_spots.py`); ещё 4 golden e2e-сценария — `tests/e2e/test_golden.py` (см. `golden/scenarios.md`).
 - **AI-классификатор с контролем стоимости и ошибок (`POST /api/v1/ai/classify-preview`):**
   - Интеграция с LLM (DeepSeek) через строгую **Pydantic-схему (Structured Output)** с лимитом `max_tokens` из таблицы `ai_instructions`, жёстким таймаутом (15 с), экспоненциальным `retry` (до 3 попыток) и автоматическим переключением на `fallback`-модель при сбоях.
 - **Живая интеграция с фронтендом (`web/lib/api/`):**
@@ -76,16 +76,28 @@
 ```text
 ai-dev-orchestrator/
 ├── src/                     # C++20 ядро: NotificationRouter, status_panel.html
+├── api/                     # FastAPI backend: api/main.py, пробы /healthz и /readyz, X-API-Key
 ├── agents/                  # Python-воркеры на корутинах: mail_worker.py, telegram_sender.py, vk_max_sender.py
+├── db/migrations/           # PostgreSQL: 001_init_schema.sql, 002_tighten_worker_grants.sql (RLS)
 ├── config/orchestrator.json # единственный источник истины: ядро, воркеры, storage, UI-навигация
 ├── web/                     # Next.js 15 + Tailwind v4 bento-дашборд (см. web/README.md)
-├── tests/                   # pytest + Playwright Python (e2e), мок-вебхуки
+├── tests/                   # pytest (TDD + слепые зоны) и Playwright Python e2e, мок-вебхуки
+├── golden/scenarios.md      # 4 golden e2e-сценария дашборда (исполняются tests/e2e/test_golden.py)
 ├── design.md                # спецификация UI: палитра, типографика, сетка, состояния
+├── architecture.md          # схема БД, роль navigator_worker, RLS, LLM Structured Output
+├── docs/api_spec.md         # контракт REST API (эндпоинты, ошибки, X-API-Key)
+├── docs/SECURITY_AUDIT.md   # Security-аудит: зависимости, SAST, OWASP Top 10:2025
+├── docs/RUNBOOK.md          # эксплуатационный ранбук: Docker Compose, reverse-proxy, откат
 ├── docs/screenshots/        # Production UI: dashboard-home.png (/), overview-mvp.png (/overview)
 ├── docs/handoff/            # PRD_CHALLENGE.md: персоны, User Stories с AC, деградация
 ├── docs/research/           # BENCHMARKING.md: ресерч аналогов и обоснование палитры
 ├── docs/troubleshooting.md  # журнал ошибок и решений: сначала смотрим сюда при любой ошибке
+├── Dockerfile.api           # образ API (non-root appuser, HEALTHCHECK /healthz)
+├── web/Dockerfile           # образ web (multi-stage node:20-alpine, non-root nextjs)
+├── docker-compose.yml       # api + web на 127.0.0.1, no-new-privileges, cap_drop: ALL
+├── .github/                 # CI (ruff + pytest + pip-audit; npm ci + typecheck + build + audit), PR-шаблон
 ├── .clinerules/gsd.md       # локальные правила GSD-Core
+├── .clinerules/review.md    # протокол независимого AI-ревью (чистый контекст, только чтение)
 ├── gsd-core/                # развёрнутый фреймворк GSD-Core (workflows, agents, bin/gsd-tools.cjs)
 └── pre-commit.bat           # валидация конфигурации перед фиксацией кода
 ```
@@ -117,8 +129,8 @@ Set-Location ..
 # 1. Запуск API (порт 8000, Swagger UI: http://127.0.0.1:8000/docs)
 .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 
-# 2. TDD-набор: 31 тест, БД и LLM подменены фейками (без сети и токенов)
-.\.venv\Scripts\python.exe -m pytest            # 31 passed
+# 2. TDD-набор + слепые зоны: 60 тестов, БД и LLM подменены фейками (без сети и токенов)
+.\.venv\Scripts\python.exe -m pytest            # 60 passed
 ```
 
 | Метод | Путь | Назначение |
@@ -150,3 +162,60 @@ Set-Location ..
 - **Модуль 1 (выбор стека):** IDE-агент VS Code + Cline, основная модель DeepSeek (cloud), локальный DeepSeek-R1 (14b) через Ollama как резерв; MCP-сервер `context7` для актуализации документации (`cline_mcp_settings.json`), архитектурные ограничения — в `CLAUDE.md`.
 - **Навыки (SKILLs):** `skills/code-review/SKILL.md` (аудит C++20 / 1С), `skills/test-generation/SKILL.md` (генерация тестов).
 - **Кастомные команды Cline:** `/review` (аудит изменённых файлов по правилам `CLAUDE.md`), `/testgen` (генерация тестовых сценариев).
+
+## 🛡️ Production Ready: QA, Security-аудит, Docker и CI/CD
+
+Финальный контур качества проекта: статический анализ с SAST-правилами, автотесты, аудит зависимостей, контейнеризация и CI/CD-гейты.
+
+### 🧪 Контур качества
+
+| Слой | Что сделано | Факт проверки |
+|---|---|---|
+| Линтер + SAST | `ruff` с правилами `E, F, I, S, BLE` (`pyproject.toml`): `S` — flake8-bandit (SAST), `BLE` — blind-except | `ruff check api/ agents/ tests/` → `All checks passed!`, exit 0 |
+| Автотесты | **60 автотестов** в `pytest -q`: 33 TDD-сценария (`tests/test_api_tdd.py`) + 27 тестов слепых зон (`tests/test_blind_spots.py`) | `pytest -q` → **60 passed**, exit 0 |
+| Golden E2E | 4 сценария (`golden/scenarios.md` → `tests/e2e/test_golden.py`, маркер `e2e`): дашборд `/`, `/email`, AI-классификация, XSS-пейлоад и 375px | `pytest tests/e2e/test_golden.py -m e2e -v` (нужен поднятый стенд) |
+| Health-пробы | `GET /healthz` (liveness, БД не трогает) → `200 {"status":"ok"}`; `GET /readyz` (`SELECT 1`) → `200`, при отказе БД — `503 db_unavailable` | `test_healthz_*`, `test_readyz_*` (`tests/test_blind_spots.py`) |
+| Защита API | Опциональный `X-API-Key` (`API_ACCESS_KEY`, сравнение `hmac.compare_digest`): все `/api/v1/*` без ключа → `401 unauthorized`; `/healthz`, `/readyz` и CORS-preflight открыты | `test_api_key_guards_api_v1_but_not_health_probes` |
+| Security-заголовки | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` на всех ответах; при `ENV_MODE=production` отключены `/docs`, `/redoc`, `/openapi.json` | `test_security_headers_present_on_every_response` |
+
+### 🔒 Security-аудит
+
+Сводка результатов из **[`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md)**:
+
+| Проверка | Инструмент | Результат |
+|---|---|---|
+| Python-зависимости | `pip-audit -r requirements.txt` | **0 уязвимостей** (`No known vulnerabilities found`, 32 пакета) |
+| SAST (bandit-правила) | `ruff check --select S,BLE api/ agents/ tests/` | **0 находок** (было 227 замечаний до правок — все закрыты или обоснованы) |
+| Секреты в коде и логах | grep-поиск + ревью маскирования | реальных секретов нет; DSN/URL/токены маскируются (`mask_dsn`, `mask_url`, `repr=False`) |
+| npm-зависимости | `npm audit` (каталог `web/`) | 2 находки: 1 moderate `next 15.5.31` и 1 high `postcss ≤8.5.22` внутри `next`; закрываются только `next@16` (`npm audit fix --force`), сознательно не применялось; CI-порог — `critical` |
+| OWASP Top 10:2025 | ручной разбор A01–A10 | **A05 Injection — mitigated** (параметризованный SQL, экранирование React, валидация URL); A01/A07 — ограничение MVP, закрыто опциональным `X-API-Key`; A02/A03/A06/A08/A09/A10 — находки закрыты в этапе 2 либо зафиксированы с планом; A04 — низкий риск (TLS до PostgreSQL — рекомендация) |
+
+Полный разбор по OWASP Top 10:2025, ограничения аудита и приоритизированные рекомендации — в `docs/SECURITY_AUDIT.md` (§7–§9).
+
+### 🐳 Docker и эксплуатация
+
+- **`Dockerfile.api`** — `python:3.12-slim`, запуск от non-root пользователя `appuser`, `HEALTHCHECK` на `/healthz`.
+- **`web/Dockerfile`** — multi-stage (`node:20-alpine`, standalone-вывод Next.js), запуск от non-root пользователя `nextjs`.
+- **`docker-compose.yml`** — сервисы `api` (`127.0.0.1:8000`) и `web` (`127.0.0.1:3000`), `restart: unless-stopped`, `no-new-privileges: true`, `cap_drop: ALL`; `env_file: .env` подключён только к `api`, секреты не вшиваются в образы.
+- **Эксплуатационный ранбук — [`docs/RUNBOOK.md`](docs/RUNBOOK.md):** подготовка VPS, `.env` и секреты, сборка и запуск, reverse-proxy Caddy/Nginx с HTTPS и HSTS/CSP, смоук-проверки после релиза, rolling update, быстрый откат, диагностика.
+
+### ⚙️ CI/CD (`.github/workflows/ci.yml`)
+
+| Гейт | Шаги |
+|---|---|
+| Backend | `ruff check api/ agents/ tests/` → `pytest -q -m "not e2e"` → `pip-audit -r requirements.txt` |
+| Frontend | `npm ci` → `npm run typecheck` → `npm run build` → `npm audit --audit-level=critical` |
+
+Триггеры — каждый `pull_request` и push в `main`/`master`, права токена минимальные (`contents: read`).
+Порог `npm audit` — `critical`: известная транзитивная `postcss` внутри `next 15.5.31` документирована в `docs/SECURITY_AUDIT.md` §9 и закрывается только мажором `next 16`, поэтому moderate/high-находки остаются видны в логе, но не роняют первый прогон CI; `typecheck` и `build` остаются обязательными.
+
+Перед мержем PR проходит независимое AI-ревью по протоколу [`.clinerules/review.md`](.clinerules/review.md) (чистый контекст, только чтение `git diff`, находки в формате `severity` / `file:line` / сценарий воспроизведения) и сверяется с чек-листом [`.github/pull_request_template.md`](.github/pull_request_template.md).
+
+### 📈 Зелёный пайплайн и прод-стенд
+
+![CI Pipeline Green](docs/screenshots/ci-pipeline-green.png)
+
+*GitHub Actions: оба гейта (backend + frontend) зелёные на PR — скриншот добавляется после первого прогона пайплайна.*
+
+- **Продакшн-стенд:** _ссылка добавляется после деплоя по `docs/RUNBOOK.md`_ — `https://dashboard.example.com` (дашборд) · `https://api.example.com/healthz` (проба API).
+- **Текущий демо-стенд:** [http://82.148.236.43:3000](http://82.148.236.43:3000).

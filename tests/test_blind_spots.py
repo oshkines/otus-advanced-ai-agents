@@ -1,0 +1,937 @@
+"""Тесты «слепых зон» Backend API (`api/main.py`): границы, ошибки, XSS, гонки.
+
+Дополняют TDD-контракт (`tests/test_api_tdd.py`) кейсами, которые обычно
+остаются за пределами happy path:
+
+* **Границы ввода** — пустые и пробельные строки, превышение лимитов длины,
+  граничные значения `limit`/`offset` (ожидается `422`, а не `500`);
+* **Error paths** — потеря PostgreSQL (инъекция сбоя соединения → `503` в
+  конверте `db_unavailable`, без стектрейса и DSN), несуществующие
+  `folder_id`/`vacancy_id` (`404 not_found`), чужие значения enum (`422`);
+* **Безопасность и XSS** — HTML/JS-пейлоады в теме письма и названии вакансии
+  сохраняются и отдаются как данные (JSON, `text/html` не появляется),
+  `javascript:`/`data:` в ссылках отклоняются или обнуляются;
+* **Конкурентность** — два одновременных `PATCH`-запроса через
+  `asyncio.gather`, параллельные `POST` одного предложения (идемпотентность);
+* **Эксплуатация** — пробы `/healthz` (без БД) и `/readyz` (`SELECT 1`, 503 при
+  отказе PostgreSQL), security-заголовки, отключение `/docs` при
+  `ENV_MODE=production`, опциональная защита `X-API-Key`.
+
+Сеть, БД и LLM не используются: шлюз и модель подменяются фейками из
+`tests/test_api_tdd.py` (сборка приложения — та же `build_app`).
+
+Запуск (Windows 11, из корня проекта):
+    .\\.venv\\Scripts\\python.exe -m pytest tests\\test_api_tdd.py tests\\test_blind_spots.py -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+TESTS_DIR: Path = Path(__file__).resolve().parent
+for _candidate in (str(PROJECT_ROOT), str(TESTS_DIR)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+
+from test_api_tdd import (  # noqa: E402 - переиспользуем фейки TDD-набора
+    API_PREFIX,
+    EMAIL_PAYLOAD,
+    FakeGateway,
+    FakeLlm,
+    build_app,
+    classification_json,
+    client_for,
+    error_code,
+    run,
+)
+
+import api.main as api  # noqa: E402 - импорт после правки sys.path
+
+# Пейлоады из OWASP-чек-листа: HTML-тег + JS, который не должен исполниться в UI.
+XSS_PAYLOAD: str = "<script>alert('xss')</script>"
+XSS_IMG_PAYLOAD: str = "<img src=x onerror=alert(1)>"
+TICKET_PAYLOAD: dict[str, Any] = {
+    "direction_from": "Москва",
+    "direction_to": "Санкт-Петербург",
+    "travel_date": "2027-01-09",
+    "train_number": "004А",
+    "car_type": "coupe",
+}
+VACANCY_PAYLOAD: dict[str, Any] = {
+    "source": "hh.ru",
+    "external_id": "blind-spot-1",
+    "title": "C++ Developer",
+    "company": "AlferSoft",
+}
+# Фиктивный ключ доступа для проверки заголовка X-API-Key (не секрет).
+TEST_API_KEY: str = "unit-test-access-key"
+API_KEY_HEADER: str = "X-API-Key"
+
+
+def assert_json_error(response: httpx.Response, status: int) -> None:
+    """Проверяет код ответа, JSON-конверт и отсутствие утечек стека/DSN."""
+    assert response.status_code == status, f"{response.request.url}: {response.text[:300]}"
+    assert response.headers["content-type"].startswith("application/json")
+    lowered = response.text.lower()
+    assert "traceback" not in lowered, "стектрейс не должен попадать в ответ"
+    assert "unit-test" not in lowered, "пароль из DSN не должен попадать в ответ"
+
+
+# ---------------------------------------------------------------------------
+# 1. Границы ввода: пустые/пробельные строки.
+# ---------------------------------------------------------------------------
+def test_blank_strings_are_rejected_with_422() -> None:
+    """Строки из одних пробелов — 422 на входе, а не мусор в БД и не вызов LLM."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        llm = FakeLlm()
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            cases: list[tuple[str, str, dict[str, Any]]] = [
+                ("POST", f"{API_PREFIX}/vacancies", {"source": " ", "title": "C++ Developer"}),
+                ("POST", f"{API_PREFIX}/vacancies", {"source": "hh.ru", "title": "   "}),
+                ("POST", f"{API_PREFIX}/vacancies", {"source": "", "title": ""}),
+                ("PATCH", f"{API_PREFIX}/vacancies/7", {"title": "   "}),
+                (
+                    "POST",
+                    f"{API_PREFIX}/rzhd/tickets",
+                    {**TICKET_PAYLOAD, "direction_from": "   "},
+                ),
+                (
+                    "POST",
+                    f"{API_PREFIX}/rzhd/tickets",
+                    {**TICKET_PAYLOAD, "direction_to": "\t\n"},
+                ),
+                ("POST", f"{API_PREFIX}/ai/classify-preview", {"kind": "email", "text": ""}),
+                ("POST", f"{API_PREFIX}/ai/classify-preview", {"kind": "email", "text": "   "}),
+                (
+                    "POST",
+                    f"{API_PREFIX}/ai/classify-preview",
+                    {"kind": "vacancy", "vacancy_title": "   ", "text": "Описание вакансии"},
+                ),
+            ]
+            for method, url, payload in cases:
+                response = await client.request(method, url, json=payload)
+                assert_json_error(response, 422)
+
+        assert gateway.called("create_vacancy") == [], "мусорные вакансии не должны доходить до БД"
+        assert gateway.called("create_ticket") == [], "мусорные рейсы не должны доходить до БД"
+        assert llm.calls == [], "пустое письмо не должно тратить токены LLM"
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 2. Границы ввода: максимальные длины.
+# ---------------------------------------------------------------------------
+def test_max_length_boundaries_return_422_not_500() -> None:
+    """Ровно лимит — принимается, лимит + 1 символ — 422 (не 500)."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        llm = FakeLlm()
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            exact_title = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "external_id": "max-ok", "title": "я" * 300},
+            )
+            long_title = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "title": "я" * 301},
+            )
+            long_company = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "company": "к" * 301},
+            )
+            long_source = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "source": "s" * 65},
+            )
+            long_description = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "description": "d" * 20001},
+            )
+            patch_long_title = await client.patch(
+                f"{API_PREFIX}/vacancies/7", json={"title": "я" * 301}
+            )
+            search_too_long = await client.get(
+                f"{API_PREFIX}/vacancies", params={"q": "q" * 121}
+            )
+            ticket_direction = await client.post(
+                f"{API_PREFIX}/rzhd/tickets",
+                json={**TICKET_PAYLOAD, "direction_from": "m" * 121},
+            )
+
+            exact_subject = await client.post(
+                f"{API_PREFIX}/ai/classify-preview",
+                json={**EMAIL_PAYLOAD, "subject": "s" * 400, "persist": False},
+            )
+            long_subject = await client.post(
+                f"{API_PREFIX}/ai/classify-preview",
+                json={**EMAIL_PAYLOAD, "subject": "s" * 401},
+            )
+            long_text = await client.post(
+                f"{API_PREFIX}/ai/classify-preview",
+                json={**EMAIL_PAYLOAD, "text": "t" * 20001},
+            )
+
+        assert exact_title.status_code == 201, "300 символов — граница включительно"
+        assert exact_subject.status_code == 200, "400 символов темы — граница включительно"
+        for response in (
+            long_title,
+            long_company,
+            long_source,
+            long_description,
+            patch_long_title,
+            search_too_long,
+            ticket_direction,
+            long_subject,
+            long_text,
+        ):
+            assert_json_error(response, 422)
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 3. Границы ввода: limit/offset пагинации.
+# ---------------------------------------------------------------------------
+def test_limit_and_offset_boundaries() -> None:
+    """`limit` вне 1..200 и отрицательный `offset` — 422; границы 1 и 200 — 200."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        endpoints = ("/vacancies", "/emails", "/rzhd/tickets")
+        async with client_for(app) as client:
+            for path in endpoints:
+                for bad in (0, -1, 201, 1000):
+                    response = await client.get(f"{API_PREFIX}{path}", params={"limit": bad})
+                    assert_json_error(response, 422)
+                for good in (1, 200):
+                    response = await client.get(f"{API_PREFIX}{path}", params={"limit": good})
+                    assert response.status_code == 200, f"{path} limit={good}: {response.text}"
+            bad_offset = await client.get(f"{API_PREFIX}/vacancies", params={"offset": -1})
+            huge_offset = await client.get(
+                f"{API_PREFIX}/vacancies", params={"offset": 10**9, "limit": 50}
+            )
+
+        assert_json_error(bad_offset, 422)
+        assert huge_offset.status_code == 200
+        assert huge_offset.json()["items"] == []
+        limits = [call["limit"] for call in gateway.called("list_vacancies")]
+        assert 1 in limits and 200 in limits, f"граничные значения не дошли до шлюза: {limits}"
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 4. Error paths: PostgreSQL недоступна (инъекция сбоя соединения).
+# ---------------------------------------------------------------------------
+class BrokenPool:
+    """Пул, потерявший соединение: любое обращение падает как ``asyncpg`` при обрыве."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise ConnectionRefusedError(f"connection refused ({name})")
+
+
+def test_database_outage_returns_503_envelope_without_stacktrace() -> None:
+    """Все ручки данных при упавшей БД отвечают 503 `db_unavailable` (не 500)."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(down=True), llm=FakeLlm())
+        requests: list[tuple[str, str, dict[str, Any] | None]] = [
+            ("GET", f"{API_PREFIX}/dashboard/summary", None),
+            ("GET", f"{API_PREFIX}/mail/folders", None),
+            ("PATCH", f"{API_PREFIX}/mail/folders/12", {"scan_mode": "headers"}),
+            ("GET", f"{API_PREFIX}/emails", None),
+            ("GET", f"{API_PREFIX}/vacancies", None),
+            ("POST", f"{API_PREFIX}/vacancies", VACANCY_PAYLOAD),
+            ("PATCH", f"{API_PREFIX}/vacancies/7", {"is_ignored": True}),
+            ("DELETE", f"{API_PREFIX}/vacancies/7", None),
+            ("GET", f"{API_PREFIX}/rzhd/tickets", None),
+            ("POST", f"{API_PREFIX}/rzhd/tickets", TICKET_PAYLOAD),
+            ("POST", f"{API_PREFIX}/ai/classify-preview", EMAIL_PAYLOAD),
+        ]
+        async with client_for(app) as client:
+            for method, url, payload in requests:
+                response = await client.request(method, url, json=payload)
+                assert_json_error(response, 503)
+                assert error_code(response) == "db_unavailable"
+                assert "navigator_worker" not in response.text
+
+    run(scenario)
+
+
+def test_missing_database_pool_degrades_gracefully() -> None:
+    """Пул не создан (нет `DATABASE_URL`): данные — 503, `/health` — 200 `degraded`."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=None)
+        async with client_for(app) as client:
+            health = await client.get(f"{API_PREFIX}/health")
+            summary = await client.get(f"{API_PREFIX}/dashboard/summary")
+            folders = await client.get(f"{API_PREFIX}/mail/folders")
+            emails = await client.get(f"{API_PREFIX}/emails")
+            vacancies = await client.get(f"{API_PREFIX}/vacancies")
+
+        assert health.status_code == 200
+        assert health.json()["status"] == "degraded"
+        assert health.json()["database"]["status"] == "unavailable"
+        for response in (summary, folders, emails, vacancies):
+            assert_json_error(response, 503)
+            assert error_code(response) == "db_unavailable"
+
+    run(scenario)
+
+
+def test_broken_asyncpg_pool_is_translated_to_503() -> None:
+    """Сырое исключение драйвера (`ConnectionRefusedError`) → 503, а не 500."""
+
+    async def scenario() -> None:
+        llm = FakeLlm()
+        gateway = api.AsyncpgGateway(BrokenPool())
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            summary = await client.get(f"{API_PREFIX}/dashboard/summary")
+            health = await client.get(f"{API_PREFIX}/health")
+            classify = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        assert_json_error(summary, 503)
+        assert error_code(summary) == "db_unavailable"
+        assert "PostgreSQL: ConnectionRefusedError" in summary.json()["detail"]["message"]
+
+        assert health.status_code == 200, "health обязан оставаться 200 даже при обрыве БД"
+        assert health.json()["status"] == "degraded"
+
+        assert_json_error(classify, 503)
+        assert llm.calls == [], "без ai_instructions модель не зовём (контроль стоимости)"
+
+    run(scenario)
+
+
+def test_missing_llm_client_returns_502() -> None:
+    """LLM-клиент не создан (нет ключа) → 502 `llm_unavailable`."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway, llm=None)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        assert_json_error(response, 502)
+        assert error_code(response) == "llm_unavailable"
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 5. Error paths: несуществующие идентификаторы и чужие enum.
+# ---------------------------------------------------------------------------
+def test_unknown_ids_return_404_not_found() -> None:
+    """`folder_id`/`vacancy_id` вне БД (и вне RLS) — 404 в едином конверте."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        gateway.folders.clear()
+        gateway.vacancies.clear()
+        app = build_app(gateway=gateway)
+        huge_id = 2**63 - 1
+        async with client_for(app) as client:
+            folder = await client.patch(
+                f"{API_PREFIX}/mail/folders/999999", json={"scan_mode": "skip"}
+            )
+            patch_vacancy = await client.patch(
+                f"{API_PREFIX}/vacancies/999999", json={"is_ignored": True}
+            )
+            delete_vacancy = await client.delete(f"{API_PREFIX}/vacancies/999999")
+            delete_huge = await client.delete(f"{API_PREFIX}/vacancies/{huge_id}")
+
+        for response, needle in (
+            (folder, "999999"),
+            (patch_vacancy, "999999"),
+            (delete_vacancy, "999999"),
+            (delete_huge, str(huge_id)),
+        ):
+            assert_json_error(response, 404)
+            assert error_code(response) == "not_found"
+            detail = response.json()["detail"]
+            assert set(detail) == {"code", "message"}
+            assert needle in detail["message"]
+
+    run(scenario)
+
+
+def test_invalid_enum_values_return_422() -> None:
+    """`work_format="SPACE"` и прочие значения вне перечня — 422 на всех ручках."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            list_vacancies = await client.get(
+                f"{API_PREFIX}/vacancies", params={"work_format": "SPACE"}
+            )
+            list_vacancies_upper = await client.get(
+                f"{API_PREFIX}/vacancies", params={"work_format": "REMOTE"}
+            )
+            create_vacancy = await client.post(
+                f"{API_PREFIX}/vacancies", json={**VACANCY_PAYLOAD, "work_format": "SPACE"}
+            )
+            create_status = await client.post(
+                f"{API_PREFIX}/vacancies", json={**VACANCY_PAYLOAD, "status": "SPACE"}
+            )
+            patch_vacancy = await client.patch(
+                f"{API_PREFIX}/vacancies/7", json={"work_format": "SPACE"}
+            )
+            ticket_car = await client.get(
+                f"{API_PREFIX}/rzhd/tickets", params={"car_type": "SPACE"}
+            )
+            ticket_status = await client.get(
+                f"{API_PREFIX}/rzhd/tickets", params={"status": "SPACE"}
+            )
+            email_category = await client.get(
+                f"{API_PREFIX}/emails", params={"category": "SPACE"}
+            )
+            email_status = await client.get(f"{API_PREFIX}/emails", params={"status": "SPACE"})
+            folder_mode = await client.patch(
+                f"{API_PREFIX}/mail/folders/12", json={"scan_mode": "SPACE"}
+            )
+
+        for response in (
+            list_vacancies,
+            list_vacancies_upper,
+            create_vacancy,
+            create_status,
+            patch_vacancy,
+            ticket_car,
+            ticket_status,
+            email_category,
+            email_status,
+            folder_mode,
+        ):
+            assert_json_error(response, 422)
+
+        assert gateway.called("create_vacancy") == [], "невалидный enum не должен писать в БД"
+
+    run(scenario)
+
+
+def test_malformed_json_and_wrong_types_return_422() -> None:
+    """Битый JSON, неверные типы и числовые границы — 422, а не 500."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway())
+        async with client_for(app) as client:
+            broken_json = await client.post(
+                f"{API_PREFIX}/vacancies",
+                content=b'{"source": "hh.ru", "title": ',
+                headers={"Content-Type": "application/json"},
+            )
+            array_body = await client.post(f"{API_PREFIX}/vacancies", json=["hh.ru"])
+            no_fields = await client.post(f"{API_PREFIX}/vacancies", json={})
+            wrong_type = await client.post(
+                f"{API_PREFIX}/vacancies", json={"source": "hh.ru", "title": 123}
+            )
+            extra_field = await client.post(
+                f"{API_PREFIX}/vacancies", json={**VACANCY_PAYLOAD, "owner": "me"}
+            )
+            bad_score = await client.post(
+                f"{API_PREFIX}/vacancies", json={**VACANCY_PAYLOAD, "score": 101}
+            )
+            negative_salary = await client.post(
+                f"{API_PREFIX}/vacancies", json={**VACANCY_PAYLOAD, "salary_min": -1}
+            )
+            negative_seats = await client.post(
+                f"{API_PREFIX}/rzhd/tickets", json={**TICKET_PAYLOAD, "seats_available": -1}
+            )
+            negative_price = await client.post(
+                f"{API_PREFIX}/rzhd/tickets", json={**TICKET_PAYLOAD, "price_rub": -0.01}
+            )
+            bad_bool = await client.get(f"{API_PREFIX}/vacancies", params={"is_ignored": "maybe"})
+            bad_date = await client.get(
+                f"{API_PREFIX}/rzhd/tickets", params={"travel_date_from": "26.12.2026"}
+            )
+
+        for response in (
+            broken_json,
+            array_body,
+            no_fields,
+            wrong_type,
+            extra_field,
+            bad_score,
+            negative_salary,
+            negative_seats,
+            negative_price,
+            bad_bool,
+            bad_date,
+        ):
+            assert_json_error(response, 422)
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 6. Безопасность и XSS.
+# ---------------------------------------------------------------------------
+def test_xss_payload_in_vacancy_fields_is_stored_as_data() -> None:
+    """`<script>` в названии/компании — это данные: JSON-ответ, без HTML и падений."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        payload = {
+            **VACANCY_PAYLOAD,
+            "external_id": "xss-1",
+            "title": XSS_PAYLOAD,
+            "company": XSS_IMG_PAYLOAD,
+            "description": f"{XSS_PAYLOAD} {XSS_IMG_PAYLOAD}",
+        }
+        async with client_for(app) as client:
+            created = await client.post(f"{API_PREFIX}/vacancies", json=payload)
+            patched = await client.patch(
+                f"{API_PREFIX}/vacancies/7", json={"title": XSS_IMG_PAYLOAD}
+            )
+            listed = await client.get(f"{API_PREFIX}/vacancies")
+
+        assert created.status_code == 201, created.text[:300]
+        created_body = created.json()
+        assert created_body["title"] == XSS_PAYLOAD, "пейлоад сохраняется как есть (данные)"
+        assert created_body["company"] == XSS_IMG_PAYLOAD
+        assert "text/html" not in created.headers["content-type"]
+
+        assert patched.status_code == 200
+        assert patched.json()["title"] == XSS_IMG_PAYLOAD
+
+        assert listed.status_code == 200
+        titles = {row["title"] for row in listed.json()["items"]}
+        assert XSS_PAYLOAD in titles, "API отдаёт пейлоад обратно строкой, а не разметкой"
+
+        stored = [row for row in gateway.vacancies.values() if row["external_id"] == "xss-1"]
+        assert len(stored) == 1
+        assert stored[0]["description"].startswith(XSS_PAYLOAD)
+
+    run(scenario)
+
+
+def test_xss_payload_in_email_subject_reaches_llm_and_db_as_text() -> None:
+    """Тема письма с `<script>`: LLM вызывается, запись сохраняется без искажений."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        llm = FakeLlm(default=classification_json("SPAM"))
+        app = build_app(gateway=gateway, llm=llm)
+        payload = {
+            **EMAIL_PAYLOAD,
+            "subject": f"Счёт: {XSS_PAYLOAD}",
+            "sender": f"{XSS_IMG_PAYLOAD}@evil.example",
+            "text": f"Тело письма {XSS_PAYLOAD} и {XSS_IMG_PAYLOAD}",
+        }
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=payload)
+
+        assert response.status_code == 200, response.text[:300]
+        assert "text/html" not in response.headers["content-type"]
+        body = response.json()
+        assert body["classification"]["category"] == "SPAM"
+        assert body["classification"]["priority"] == "LOW"
+        saved = gateway.saved_emails[0]
+        assert saved["subject"] == payload["subject"]
+        assert saved["sender"] == payload["sender"]
+        prompt_text = llm.calls[0]["messages"][-1]["content"]
+        assert XSS_PAYLOAD in prompt_text, "пейлоад уходит в промпт текстом, а не разметкой"
+
+    run(scenario)
+
+
+def test_dangerous_url_schemes_are_rejected_or_neutralized() -> None:
+    """`javascript:`/`data:` в ссылках: вход — 422, ответ модели — `null`."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        llm = FakeLlm(
+            default=classification_json(
+                "SPAM_VALUABLE",
+                spam_tag="promo",
+                spam_url="javascript:alert(document.cookie)",
+            )
+        )
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            vacancy_js = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "url": "javascript:alert(1)"},
+            )
+            vacancy_data = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json={**VACANCY_PAYLOAD, "url": "data:text/html,<script>alert(1)</script>"},
+            )
+            ticket_js = await client.post(
+                f"{API_PREFIX}/rzhd/tickets",
+                json={**TICKET_PAYLOAD, "booking_url": "javascript:alert(1)"},
+            )
+            classify = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        for response in (vacancy_js, vacancy_data, ticket_js):
+            assert_json_error(response, 422)
+
+        assert classify.status_code == 200, classify.text[:300]
+        classification = classify.json()["classification"]
+        assert classification["category"] == "SPAM_VALUABLE"
+        assert classification["spam_url"] is None, "javascript: не должен попасть в UI"
+        assert gateway.saved_spam[0]["spam_url"] is None
+
+    run(scenario)
+
+
+def test_html_in_path_is_not_reflected() -> None:
+    """HTML в path-параметре и на несуществующем маршруте не отражается в ответе."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway())
+        # Пейлоад без `/`: закодированный слэш разбил бы путь на сегменты (404 маршрута).
+        encoded = "%3Cscript%3Ealert(1)%3Cscript%3E"
+        async with client_for(app) as client:
+            bad_vacancy_path = await client.patch(
+                f"{API_PREFIX}/vacancies/{encoded}", json={"is_ignored": True}
+            )
+            bad_folder_path = await client.patch(
+                f"{API_PREFIX}/mail/folders/{encoded}", json={"scan_mode": "skip"}
+            )
+            unknown = await client.get(f"/{encoded}")
+
+        assert_json_error(bad_vacancy_path, 422)
+        assert_json_error(bad_folder_path, 422)
+        # 422 FastAPI (/docs/api_spec.md §2.2) отдаётся как JSON-данные: путь с HTML
+        # попадает лишь в поле input, а Content-Type остаётся application/json —
+        # браузер не рендерит такое тело как разметку.
+        assert bad_vacancy_path.headers["content-type"].startswith("application/json")
+        assert bad_folder_path.headers["content-type"].startswith("application/json")
+        assert "text/html" not in bad_vacancy_path.headers["content-type"]
+        assert isinstance(bad_vacancy_path.json()["detail"], list)
+
+        assert unknown.status_code == 404
+        assert unknown.headers["content-type"].startswith("application/json")
+        assert "<script>" not in unknown.text
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 7. Конкурентность (race condition).
+# ---------------------------------------------------------------------------
+def test_concurrent_status_patches_are_consistent() -> None:
+    """Два одновременных PATCH статуса: без падений, финальное состояние целостно."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            viewed, applied = await asyncio.gather(
+                client.patch(f"{API_PREFIX}/vacancies/7", json={"status": "viewed"}),
+                client.patch(f"{API_PREFIX}/vacancies/7", json={"status": "applied"}),
+            )
+            final = await client.get(f"{API_PREFIX}/vacancies", params={"limit": 200})
+
+        assert viewed.status_code == 200, viewed.text[:300]
+        assert applied.status_code == 200, applied.text[:300]
+        assert viewed.json()["id"] == applied.json()["id"] == 7
+        assert viewed.json()["status"] == "viewed"
+        assert applied.json()["status"] == "applied"
+
+        assert final.status_code == 200
+        rows = [row for row in final.json()["items"] if row["id"] == 7]
+        assert len(rows) == 1, "гонка не должна плодить дубли строк"
+        assert rows[0]["status"] in {"viewed", "applied"}
+        assert len(gateway.called("update_vacancy")) == 2
+
+    run(scenario)
+
+
+def test_concurrent_identical_creates_are_idempotent() -> None:
+    """Два одновременных POST одного предложения: 201 + 200 и ровно одна строка."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        payload = {**VACANCY_PAYLOAD, "external_id": "race-1", "title": "Гонка UPSERT"}
+        async with client_for(app) as client:
+            first, second = await asyncio.gather(
+                client.post(f"{API_PREFIX}/vacancies", json=payload),
+                client.post(f"{API_PREFIX}/vacancies", json=payload),
+            )
+            listed = await client.get(f"{API_PREFIX}/vacancies", params={"q": "Гонка UPSERT"})
+
+        statuses = sorted([first.status_code, second.status_code])
+        assert statuses == [200, 201], f"ожидались 200 и 201, получено {statuses}"
+        duplicates = [
+            row
+            for row in gateway.vacancies.values()
+            if row["source"] == payload["source"] and row["external_id"] == "race-1"
+        ]
+        assert len(duplicates) == 1, "UPSERT не должен создавать дубли"
+        assert listed.json()["total"] == 1
+
+    run(scenario)
+
+
+def test_concurrent_folder_updates_and_reads_do_not_crash() -> None:
+    """Параллельные PATCH папки и чтения: все ответы 200, режим из контракта."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        modes = ["headers", "skip", "full", "headers", "skip"]
+        async with client_for(app) as client:
+            responses = await asyncio.gather(
+                *(
+                    client.patch(f"{API_PREFIX}/mail/folders/12", json={"scan_mode": mode})
+                    for mode in modes
+                ),
+                *(
+                    client.get(f"{API_PREFIX}/mail/folders", params={"account_id": 1})
+                    for _ in modes
+                ),
+            )
+            final = await client.get(f"{API_PREFIX}/mail/folders", params={"account_id": 1})
+
+        assert all(response.status_code == 200 for response in responses)
+        assert final.status_code == 200
+        items = final.json()["items"]
+        assert len(items) == 1, "папка одна, дублей быть не должно"
+        assert items[0]["scan_mode"] in {"full", "headers", "skip"}
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 8. Эксплуатация: health-пробы, security-заголовки, production-режим, X-API-Key.
+# ---------------------------------------------------------------------------
+def test_healthz_liveness_does_not_touch_database() -> None:
+    """`GET /healthz` — 200 `{"status": "ok"}` без единого обращения к PostgreSQL."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get("/healthz")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        assert gateway.called("ping") == [], "liveness-проба не должна ходить в БД"
+        assert gateway.calls == [], "liveness-проба не должна дергать шлюз вообще"
+
+    run(scenario)
+
+
+def test_readyz_runs_select_1_and_reports_ready() -> None:
+    """`GET /readyz` — 200 `{"status": "ok"}` после реального `SELECT 1` (ping)."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get("/readyz")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        assert len(gateway.called("ping")) == 1, "readiness обязана сделать SELECT 1"
+
+    run(scenario)
+
+
+def test_readyz_returns_503_when_database_is_unavailable() -> None:
+    """`GET /readyz`: БД упала или пул не создан → 503 `db_unavailable`, без DSN."""
+
+    async def scenario() -> None:
+        app_down = build_app(gateway=FakeGateway(down=True))
+        app_no_pool = build_app(gateway=None)
+        async with client_for(app_down) as client:
+            down = await client.get("/readyz")
+            down_healthz = await client.get("/healthz")
+        async with client_for(app_no_pool) as client:
+            no_pool = await client.get("/readyz")
+            no_pool_healthz = await client.get("/healthz")
+
+        assert_json_error(down, 503)
+        assert error_code(down) == "db_unavailable"
+        assert_json_error(no_pool, 503)
+        assert error_code(no_pool) == "db_unavailable"
+        assert "navigator_worker" not in down.text
+        assert down_healthz.status_code == 200, "живость процесса не зависит от БД"
+        assert no_pool_healthz.status_code == 200
+
+    run(scenario)
+
+
+def test_readyz_with_broken_asyncpg_pool_returns_503() -> None:
+    """Сырое исключение драйвера в `SELECT 1` → 503, а не 500."""
+
+    async def scenario() -> None:
+        gateway = api.AsyncpgGateway(BrokenPool())
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get("/readyz")
+
+        assert_json_error(response, 503)
+        assert error_code(response) == "db_unavailable"
+
+    run(scenario)
+
+
+def test_security_headers_present_on_every_response() -> None:
+    """Заголовки `nosniff`/`DENY`/`no-referrer` есть и на 200, и на 4xx/5xx."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(down=True))
+        async with client_for(app) as client:
+            ok = await client.get("/healthz")
+            invalid = await client.patch(
+                f"{API_PREFIX}/vacancies/abc", json={"is_ignored": True}
+            )
+            missing = await client.get("/no-such-route")
+            unavailable = await client.get("/readyz")
+
+        assert ok.status_code == 200
+        assert invalid.status_code == 422
+        assert missing.status_code == 404
+        assert unavailable.status_code == 503
+        for response in (ok, invalid, missing, unavailable):
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["x-frame-options"] == "DENY"
+            assert response.headers["referrer-policy"] == "no-referrer"
+
+    run(scenario)
+
+
+
+def test_swagger_enabled_in_development_and_disabled_in_production() -> None:
+    """`ENV_MODE=production` закрывает `/docs`, `/redoc`, `/openapi.json`; в dev — открыты."""
+
+    async def scenario() -> None:
+        dev_app = build_app(gateway=FakeGateway())
+        prod_app = build_app(gateway=FakeGateway(), env_mode="production")
+        async with client_for(dev_app) as client:
+            dev_docs = await client.get("/docs")
+            dev_redoc = await client.get("/redoc")
+            dev_openapi = await client.get("/openapi.json")
+        async with client_for(prod_app) as client:
+            prod_docs = await client.get("/docs")
+            prod_redoc = await client.get("/redoc")
+            prod_openapi = await client.get("/openapi.json")
+            prod_healthz = await client.get("/healthz")
+            prod_readyz = await client.get("/readyz")
+            prod_api = await client.get(f"{API_PREFIX}/health")
+
+        assert dev_docs.status_code == 200
+        assert dev_redoc.status_code == 200
+        assert dev_openapi.status_code == 200
+        for response in (prod_docs, prod_redoc, prod_openapi):
+            assert response.status_code == 404, f"в production {response.request.url} закрыт"
+        assert prod_healthz.status_code == 200
+        assert prod_readyz.status_code == 200
+        assert prod_api.status_code == 200, "ENV_MODE не должен ломать ручки данных"
+
+    run(scenario)
+
+
+def test_openapi_mode_does_not_expose_health_probes() -> None:
+    """`/healthz` и `/readyz` не попадают в OpenAPI — контракт `/api/v1/*` не меняется."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway())
+        async with client_for(app) as client:
+            response = await client.get("/openapi.json")
+
+        assert response.status_code == 200
+        paths = set(response.json()["paths"])
+        assert "/healthz" not in paths
+        assert "/readyz" not in paths
+
+    run(scenario)
+
+
+def test_api_key_is_optional_without_env_variable() -> None:
+    """Без `API_ACCESS_KEY` работает открытый режим локальной разработки."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(), api_access_key="")
+        async with client_for(app) as client:
+            response = await client.get(f"{API_PREFIX}/vacancies")
+
+        assert response.status_code == 200, "открытый режим не должен требовать ключ"
+
+    run(scenario)
+
+
+def test_api_key_guards_api_v1_but_not_health_probes() -> None:
+    """С `API_ACCESS_KEY`: `/api/v1/*` без/с неверным ключом → 401, пробы открыты."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(), api_access_key=TEST_API_KEY)
+        async with client_for(app) as client:
+            no_key = await client.get(f"{API_PREFIX}/vacancies")
+            wrong_key = await client.get(
+                f"{API_PREFIX}/vacancies", headers={API_KEY_HEADER: "wrong-key"}
+            )
+            wrong_post = await client.post(f"{API_PREFIX}/vacancies", json=VACANCY_PAYLOAD)
+            right_key = await client.get(
+                f"{API_PREFIX}/vacancies", headers={API_KEY_HEADER: TEST_API_KEY}
+            )
+            right_post = await client.post(
+                f"{API_PREFIX}/vacancies",
+                json=VACANCY_PAYLOAD,
+                headers={API_KEY_HEADER: TEST_API_KEY},
+            )
+            probe_healthz = await client.get("/healthz")
+            probe_readyz = await client.get("/readyz")
+            preflight = await client.options(
+                f"{API_PREFIX}/vacancies",
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": API_KEY_HEADER,
+                },
+            )
+
+        for response in (no_key, wrong_key, wrong_post):
+            assert_json_error(response, 401)
+            assert error_code(response) == "unauthorized"
+            assert TEST_API_KEY not in response.text, "ключ не должен эхо-иться в ответе"
+            assert response.headers["x-content-type-options"] == "nosniff"
+        assert no_key.headers["www-authenticate"] == "ApiKey"
+        assert right_key.status_code == 200
+        assert right_post.status_code == 201, right_post.text[:300]
+        assert probe_healthz.status_code == 200
+        assert probe_readyz.status_code == 200
+        assert preflight.status_code == 200, "CORS-preflight не должен требовать ключ"
+
+    run(scenario)
+
+
+def test_api_key_protects_legacy_health_route_under_api_v1() -> None:
+    """`/api/v1/health` — ручка данных под `/api/v1/*`, значит тоже за ключом."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(), api_access_key=TEST_API_KEY)
+        async with client_for(app) as client:
+            without_key = await client.get(f"{API_PREFIX}/health")
+            with_key = await client.get(
+                f"{API_PREFIX}/health", headers={API_KEY_HEADER: TEST_API_KEY}
+            )
+
+        assert without_key.status_code == 401
+        assert_json_error(without_key, 401)
+        assert with_key.status_code == 200
+        assert with_key.json()["status"] == "ok"
+
+    run(scenario)
+

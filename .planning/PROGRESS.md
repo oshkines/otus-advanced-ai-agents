@@ -64,7 +64,9 @@
 
 - [x] Прочитаны актуальные артефакты GSD (`.planning/*`), `config/orchestrator.json`,
       `src/status_panel.html`, `pre-commit.bat`, `.clinerules`, `CLAUDE.md`.
-- [x] Зафиксировано отсутствие `design.md` и `.clinerules/gsd.md`; роль gsd-правил выполняют
+- [x] Актуальное состояние (ревизия 13.11.2026): `design.md` **существует** в корне и синхронизирован
+      с токенами `web/app/globals.css`; `.clinerules/` — каталог (`gsd.md` + `hooks/`), GSD-фреймворк
+      развёрнут в `gsd-core/`. Роль gsd-правил выполняют `.clinerules/gsd.md` + `gsd-core/` +
       `.planning/ROADMAP.md` + `.planning/PROGRESS.md`.
 - [x] Фаза инициализирована по конвенции `/gsd-discuss-phase`:
       `.planning/phases/phase-05-bento-dashboard/DISCUSS.md` (+ `DESIGN.md`, `CONTRACT.md`).
@@ -109,7 +111,7 @@
 ### Favicon: иконка вкладки (финальный визуальный штрих, 02.11.2026)
 
 - [x] `web/app/icon.svg` — иконка вкладки: геометрия корабля Trimaxion перенесена 1:1 из
-      `web/components/icons.tsx` (`TrimaxionGlyph`, `viewBox 0 0 24 24`) в самостоятельный SVG
+      `web/components/brand/TrimaxionMark.tsx` (ранее `TrimaxionGlyph`, `viewBox 0 0 24 24`) в самостоятельный SVG
       32×32 на подложке `--color-canvas` (#0a0e17) с обводкой `--color-primary` (#58a6ff) —
       тот же силуэт, что в логотипе сайдбара.
 - [x] Next.js 15 file-based metadata: `app/icon.svg` подхвачен автоматически, в HTML отдаётся
@@ -120,6 +122,47 @@
       dev на :3000 возвращён и отвечает 200 (`/icon.svg` → 200) · скриншот
       `web/public/screenshots/dashboard_desktop.png` переснят с production-сборки
       (`start:e2e`, 1440×900, dsf=2, reduced-motion, PNG 2880×1800, 678 207 Б).
+
+### Production UI polish + публичная страница `/overview` (13.11.2026)
+
+- [x] **Техдолг документации:** из `DISCUSS.md` и `PROGRESS.md` удалены устаревшие утверждения
+      об «отсутствии `design.md`» и о том, что `.clinerules` — файл; текст синхронизирован
+      с реальным состоянием (`design.md` в корне, `.clinerules/` — каталог, `gsd-core/` — фреймворк).
+- [x] **Дизайн-токены (`@theme`):** радиусы приведены к шкале и семантике —
+      `--radius-bento` 12 px (карточки), `--radius-bento-inner` / `--radius-control` 8 px
+      (интерактив, кнопки, поля), `--radius-control-sm` 6 px, `--radius-pill`; добавлены
+      motion-токены `--ease-standard`, `--ease-emphasis`, `--duration-quick`, `--duration-reveal`.
+- [x] **Шрифты с кириллицей:** `next/font` (`Inter`, `JetBrains Mono`) с subsets `latin` + `cyrillic`,
+      переменные `--font-inter` / `--font-jetbrains-mono` подключены к `--font-sans` / `--font-mono`;
+      в рантайме только self-hosted файлы, внешних CDN-запросов нет.
+- [x] **Иконки:** единый набор `lucide-react` через `components/icons.tsx` (10 имён, один
+      `strokeWidth`/размер); бренд-знак Trimaxion вынесен в `components/brand/TrimaxionMark.tsx`
+      и в иконный набор не входит.
+- [x] **Motion:** `MotionProvider` (`<MotionConfig reducedMotion="user">`) в корневом layout;
+      появление Bento-карточек — 14 px / 420 ms / стаггер 40 ms; `Pressable` даёт hover/tap-отклик
+      (сдвиг 1 px, `scale 0.98`, 160 ms) всем активным кнопкам; карточки `not_connected`
+      отклика не имеют.
+- [x] **Пасхалка «Корабль Trimaxion в глубине»:** `components/brand/TrimaxionShip.tsx` (корпус,
+      купол, дюза, три выдвижные ступени-стабилизатора, металлический блик, `non-scaling-stroke`)
+      + `components/layout/TrimaxionPassage.tsx` на GSAP: звезда 2×2 px → `scale 0.05 → 0.35`,
+      `opacity ≤ 0.35`, `blur(0.5px)`, два следа, крен `rotateY/rotateZ`, уход вглубь или за край,
+      пауза 15–30 s. Всё внутри
+      `gsap.matchMedia().add("(prefers-reduced-motion: no-preference) and (min-width: 768px)")`;
+      на мобильных и при `prefers-reduced-motion` узел в DOM не монтируется.
+- [x] **Публичный MVP-роут `/overview`** (статический): оффер, 4 модуля (Email-каскад, мониторинг
+      РЖД, парсер вакансий, NotificationRouter), путь события, честный блок `not_connected`,
+      CTA в рабочий дашборд `/`. Для этого `AppShell` перенесён в `app/(dashboard)/layout.tsx`
+      (`force-dynamic` теперь на группе), корневой layout стал статическим.
+- [x] **Готовность к деплою:** `next.config.ts` — `poweredByHeader: false`, opt-in
+      `output: "standalone"` через `BUILD_STANDALONE=1`, `outputFileTracingIncludes` для
+      `../config/orchestrator.json`; scripts `dev:preview` (3080) и `start:prod` (порт из `PORT`);
+      `web/README.md` дополнен разделом «Деплой» (Vercel / TimeWeb Cloud).
+- [x] **Проверки 13.11.2026:** `npm run typecheck` → exit 0 · `npm run build` → exit 0
+      (7 маршрутов: `ƒ /`, `ƒ /email`, `ƒ /vacancies`, `ƒ /rzhd`, `○ /overview`, `○ /_not-found`,
+      `○ /icon.svg`) · `/`, `/overview`, `/email`, `/vacancies`, `/rzhd` → HTTP 200, консоль без
+      ошибок · горизонтального скролла нет: 1440 px → `scrollWidth = clientWidth = 1440`,
+      375 px → `375` на `/` и `/overview` · шрифты `Inter` и `JetBrains Mono` в статусе `loaded` ·
+      узел пасхалки: 1 на desktop, 0 при ширине 375 px, 0 при `prefers-reduced-motion: reduce`.
 
 ### Открытые пункты (не блокируют фиксацию, Phase 6)
 

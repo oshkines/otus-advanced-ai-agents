@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Production-образ Backend API (FastAPI + uvicorn, api/main.py).
+#
+# Сборка (контекст — КОРЕНЬ репозитория):
+#   docker build -f Dockerfile.api -t ai-dev-orchestrator-api:latest .
+# Запуск: uvicorn на 0.0.0.0:8000 от непривилегированного пользователя appuser.
+# Секреты (DATABASE_URL, ENV_DEEPSEEK_API_KEY, API_ACCESS_KEY) в образ НЕ вшиваются —
+# передаются в контейнер через env_file: .env (docker-compose.yml) или docker run --env-file.
+
+FROM python:3.12-slim AS runtime
+
+# Не пишем .pyc и не буферизуем stdout: логи сразу видны в `docker compose logs`.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    ENV_MODE=production \
+    PORT=8000
+
+WORKDIR /app
+
+# Зависимости отдельным кэшируемым слоем ДО копирования кода:
+# правки api/ и agents/ не переустанавливают pip-пакеты.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Отдельный системный пользователь: приложение не работает от root.
+RUN groupadd --system --gid 1001 appuser \
+    && useradd --system --uid 1001 --gid appuser --no-create-home \
+       --home-dir /app --shell /usr/sbin/nologin appuser
+
+# Только рантайм-код: API, python-воркеры (нужны для POST /mail/sync-folders) и конфиг ядра.
+COPY --chown=appuser:appuser api/ ./api/
+COPY --chown=appuser:appuser agents/*.py ./agents/
+COPY --chown=appuser:appuser config/orchestrator.json ./config/orchestrator.json
+
+USER appuser
+
+EXPOSE 8000
+
+# HEALTHCHECK на лёгкую liveness-пробу /healthz (БД не трогает), только stdlib Python.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,19 @@
+# Гигиена контекста для каталога web/ (сборка compose идёт с корня репозитория
+# и подчиняется корневому .dockerignore; этот файл страхует ручные сборки).
+.git
+.gitignore
+.env
+.env.*
+.venv
+node_modules
+.next
+out
+tests
+__pycache__
+*.py[cod]
+*.log
+*.tsbuildinfo
+next-env.d.ts
+dev-*.log
+.preview-server.*.log
+README.md

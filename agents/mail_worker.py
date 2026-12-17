@@ -1814,7 +1814,7 @@ async def close_ai_client(client: Any) -> None:
         result = close()
         if asyncio.iscoroutine(result):
             await result
-    except Exception as exc:  # закрытие не должно ронять воркер при остановке
+    except Exception as exc:  # noqa: BLE001 - закрытие не должно ронять воркер при остановке
         log(f"ИИ: ошибка закрытия клиента: {exc}")
 
 
@@ -1856,7 +1856,7 @@ class CoreNotifier:
             if callable(closer):
                 try:
                     await closer()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - закрытие HTTP-клиента при остановке не должно ронять воркер
                     log(f"ЯДРО: ошибка закрытия HTTP-клиента: {exc}")
         self._client = None
 
@@ -1874,7 +1874,7 @@ class CoreNotifier:
             except asyncio.TimeoutError:
                 log(f"ЯДРО: POST {masked} не ответил за {self._settings.timeout_sec:g}с "
                     f"(попытка {attempt}/{attempts})")
-            except Exception as exc:  # сеть, DNS, TLS
+            except Exception as exc:  # noqa: BLE001 - сеть, DNS, TLS
                 log(f"ЯДРО: POST {masked} не удался (попытка {attempt}/{attempts}): {exc}")
             else:
                 status = int(getattr(response, "status_code", 0))
@@ -1969,7 +1969,7 @@ async def close_database_pool(pool: Any) -> None:
         result = close()
         if asyncio.iscoroutine(result):
             await result
-    except Exception as exc:  # остановка не должна падать из-за закрытия
+    except Exception as exc:  # noqa: BLE001 - остановка не должна падать из-за закрытия
         log(f"БД: ошибка закрытия пула: {exc}")
 
 
@@ -2349,7 +2349,7 @@ class MailboxWorker:
             return
         try:
             await self._gateway.touch_account(account_id, error=error)
-        except Exception as exc:  # диагностика БД не должна ломать опрос
+        except Exception as exc:  # noqa: BLE001 - диагностика БД не должна ломать опрос
             log(
                 f"[{self._provider.id}] БД: не удалось обновить статус ящика: "
                 f"{type(exc).__name__}: {exc}"
@@ -2366,7 +2366,7 @@ class MailboxWorker:
             return 0
         try:
             saved = await self._gateway.save_folders(account_id, folders)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - сбой БД не должен ронять опрос ящика
             log(
                 f"[{provider.id}] БД: не удалось сохранить папки: "
                 f"{type(exc).__name__}: {exc}"
@@ -2432,7 +2432,7 @@ class MailboxWorker:
         if callable(state_getter):
             try:
                 state = as_text(state_getter())
-            except Exception:  # состояние недоступно после обрыва - просто пробуем logout
+            except Exception:  # noqa: BLE001 - состояние недоступно после обрыва - просто пробуем logout
                 state = ""
         if state and state not in {"AUTH", "SELECTED"}:
             protocol = getattr(client, "protocol", None)
@@ -2440,7 +2440,7 @@ class MailboxWorker:
             if transport is not None:
                 try:
                     transport.close()
-                except Exception as exc:  # транспорт мог закрыться сам
+                except Exception as exc:  # noqa: BLE001 - транспорт мог закрыться сам
                     log(f"[{self._provider.id}] закрытие транспорта: {type(exc).__name__}: {exc}")
             pending = getattr(client, "_client_task", None)
             if pending is not None and not pending.done():
@@ -2452,7 +2452,7 @@ class MailboxWorker:
             return
         try:
             await asyncio.wait_for(logout(), timeout=self._provider.command_timeout_sec)
-        except Exception as exc:  # обрыв уже закрытой сессии - не ошибка воркера
+        except Exception as exc:  # noqa: BLE001 - обрыв уже закрытой сессии - не ошибка воркера
             log(f"[{self._provider.id}] закрытие сессии: {type(exc).__name__}: {exc}")
 
     async def _wait(self, awaitable: Awaitable[Any], timeout: float, label: str) -> Any:
@@ -2493,7 +2493,7 @@ class MailboxWorker:
                 action = await self._handle_message(client, seq)
             except (ImapSessionError, asyncio.CancelledError):
                 raise
-            except Exception as exc:  # одно письмо не должно ронять весь ящик
+            except Exception as exc:  # noqa: BLE001 - одно письмо не должно ронять весь ящик
                 log(f"[{provider.id}] письмо #{seq}: ошибка {type(exc).__name__}: {exc}")
                 action = "error"
             emit_event(provider.id, action, seq=seq)
@@ -2540,7 +2540,7 @@ class MailboxWorker:
             await self._command(client.store, seq, "+FLAGS", r"(\Seen)", label=f"store {seq} Seen")
         except ImapSessionError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - сервер IMAP мог отвергнуть STORE: письмо останется непрочитанным
             log(f"[{self._provider.id}] не удалось пометить письмо #{seq} прочитанным: {exc}")
 
     # --- каскадная обработка одного письма --------------------------------
@@ -2717,7 +2717,7 @@ class MailboxWorker:
         )
         try:
             return await self._gateway.upsert_email(record)
-        except Exception as exc:  # БД не должна блокировать почту
+        except Exception as exc:  # noqa: BLE001 - БД не должна блокировать почту
             log(
                 f"[{self._provider.id}] БД: ошибка записи письма "
                 f"{envelope.external_id}: {type(exc).__name__}: {exc}"
@@ -2760,7 +2760,7 @@ class MailboxWorker:
             )
             try:
                 stored = await self._gateway.save_valuable_spam(email_id, record)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - сбой записи valuable_spam не должен ронять опрос
                 log(
                     f"[{provider.id}] БД: valuable_spam не сохранён: "
                     f"{type(exc).__name__}: {exc}"
@@ -2770,7 +2770,7 @@ class MailboxWorker:
             if email_id is not None and self._gateway is not None:
                 try:
                     await self._gateway.mark_email_deleted(email_id)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - отметка об удалении в БД не критична для обработки письма
                     log(f"[{provider.id}] БД: отметка об удалении не сохранена: {exc}")
             log(
                 f"[{provider.id}] SPAM_VALUABLE: тег={classification.spam_tag!r} "
@@ -2811,7 +2811,7 @@ class MailboxWorker:
             )
         except ImapSessionError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - пометка Deleted в IMAP не должна ронять опрос ящика
             log(f"[{self._provider.id}] не удалось пометить письмо #{seq} на удаление: {exc}")
 
 
@@ -2843,7 +2843,7 @@ class MailboxWorker:
             return False
         try:
             delivered = bool(await self._notifier.send(payload))
-        except Exception as exc:  # ошибка доставки не должна ронять опрос
+        except Exception as exc:  # noqa: BLE001 - ошибка доставки не должна ронять опрос
             log(f"[{self._provider.id}] ошибка отправки в ядро: {type(exc).__name__}: {exc}")
             delivered = False
         if delivered:
@@ -2980,14 +2980,14 @@ async def run_folder_sync(
             saved_total += await worker.folder_sync()
         except ConfigError:
             raise
-        except Exception as exc:  # сбой одного ящика не останавливает остальные
+        except Exception as exc:  # noqa: BLE001 - сбой одного ящика не останавливает остальные
             failures += 1
             message = f"{type(exc).__name__}: {exc}"
             log(f"[{provider.id}] синхронизация папок не удалась: {message}")
             if provider.account_id is not None:
                 try:
                     await gateway.touch_account(provider.account_id, error=message)
-                except Exception as db_exc:
+                except Exception as db_exc:  # noqa: BLE001 - диагностика БД не должна ломать sync
                     log(f"[{provider.id}] БД: статус ошибки не сохранён: {db_exc}")
     log(
         f"SYNC-FOLDERS: ящиков={len(providers)}, папок сохранено={saved_total}, "
@@ -3174,7 +3174,7 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_OK
     except ConfigError:
         raise
-    except Exception as exc:  # фатальная ошибка вне цикла reconnect
+    except Exception as exc:  # noqa: BLE001 - фатальная ошибка вне цикла reconnect
         log(f"ФАТАЛЬНАЯ ОШИБКА: {type(exc).__name__}: {exc}")
         return EXIT_RUNTIME_ERROR
 
@@ -3240,7 +3240,7 @@ async def resolve_providers(
     if gateway is not None:
         try:
             accounts = await gateway.fetch_active_accounts()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - без БД воркер переходит в legacy-режим
             log(f"БД: не удалось прочитать mail_accounts: {type(exc).__name__}: {exc}")
             accounts = []
 

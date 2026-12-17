@@ -1,0 +1,92 @@
+# Production-развёртывание AI Dev Orchestrator на VPS (пошагово — docs/RUNBOOK.md).
+#
+# Безопасность:
+#   * порты опубликованы только на loopback 127.0.0.1 — наружу смотрит reverse-proxy
+#     (Caddy/Nginx с HTTPS), контейнеры не доступны из интернета напрямую;
+#   * no-new-privileges + сброс Linux capabilities — процесс не может повысить права;
+#   * секреты API (DATABASE_URL, ENV_DEEPSEEK_API_KEY, API_ACCESS_KEY) читаются из .env
+#     через env_file и НЕ вшиваются в образ;
+#   * web не получает .env: дашборду не нужны ни DSN PostgreSQL, ни ключ LLM
+#     (NEXT_PUBLIC_API_URL/KEY передаются build-аргументами и инлайнятся при сборке).
+#
+# Запуск: docker compose up -d --build
+# Проверка: docker compose ps && curl -fsS http://127.0.0.1:8000/healthz
+
+name: ai-dev-orchestrator
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: ai-dev-orchestrator-api:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Профиль эксплуатации: /docs, /redoc, /openapi.json отключены (ENV_MODE из .env
+      # перекрывается осознанно — стенд считается production).
+      ENV_MODE: production
+    ports:
+      - "127.0.0.1:8000:8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+      args:
+        # Compose сам подставляет значения из .env; NEXT_PUBLIC_API_KEY берётся из
+        # того же API_ACCESS_KEY, что и у API (иначе дашборд получит 401).
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://127.0.0.1:8000}
+        NEXT_PUBLIC_API_KEY: ${API_ACCESS_KEY:-}
+    image: ai-dev-orchestrator-web:latest
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      ORCHESTRATOR_CONFIG_PATH: /app/config/orchestrator.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:3000/
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

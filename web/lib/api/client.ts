@@ -42,6 +42,9 @@ export const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
 /** Префикс всех ручек (`api/main.py` → `APIRouter(prefix="/api/v1")`). */
 export const API_PREFIX = "/api/v1";
 
+/** Заголовок опциональной авторизации (`API_ACCESS_KEY` на бэкенде). */
+export const API_KEY_HEADER = "X-API-Key";
+
 /** Текст статуса, который видят страницы при недоступном FastAPI. */
 export const API_OFFLINE_LABEL = "API offline / fallback";
 
@@ -92,6 +95,16 @@ export function getApiBaseUrl(): string {
   const raw = (process.env.NEXT_PUBLIC_API_URL ?? "").trim();
   const base = raw.length > 0 ? raw : DEFAULT_API_BASE_URL;
   return base.replace(/\/+$/, "");
+}
+
+/**
+ * Ключ доступа к API из окружения сборки (`NEXT_PUBLIC_API_KEY`).
+ *
+ * Пустая строка — открытый режим локальной разработки (бэкенд без `API_ACCESS_KEY`).
+ * На VPS значение задаётся build-аргументом Docker и должно совпадать с `API_ACCESS_KEY`.
+ */
+export function getApiAccessKey(): string {
+  return (process.env.NEXT_PUBLIC_API_KEY ?? "").trim();
 }
 
 /** Полный URL ручки: `apiEndpoint("/api/v1/health")`. */
@@ -161,6 +174,7 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
   }, timeoutMs);
   const startedAt = Date.now();
 
+  const accessKey = getApiAccessKey();
   const init: RequestInit = {
     method: options.method ?? "GET",
     cache: "no-store",
@@ -168,6 +182,7 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
     headers: {
       Accept: "application/json",
       ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(accessKey.length === 0 ? {} : { [API_KEY_HEADER]: accessKey }),
       ...options.headers,
     },
   };

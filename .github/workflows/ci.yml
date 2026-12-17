@@ -1,0 +1,89 @@
+# CI/CD гейты AI Dev Orchestrator.
+#
+# Триггеры: каждый pull_request и push в main/master.
+# Backend-гейт:  ruff (lint + SAST-правила S/BLE) → pytest (unit, без e2e) → pip-audit.
+# Frontend-гейт: npm ci (по package-lock.json) → typecheck → build → npm audit (critical+).
+# Порог critical: транзитивная postcss в next 15.5.31 закрывается только мажором next 16
+# (docs/SECURITY_AUDIT.md §9), поэтому moderate/high-находки логируются, но не роняют CI.
+# Секреты не требуются: тесты подменяют БД и LLM фейками (tests/test_api_tdd.py).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+
+# Минимальные права токена: только чтение репозитория.
+permissions:
+  contents: read
+
+# Новый push в ту же ветку отменяет устаревший прогон.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend gate (ruff, pytest, pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff pip-audit
+
+      - name: Lint + SAST (ruff)
+        run: ruff check api/ agents/ tests/
+
+      - name: Unit tests (pytest, без e2e)
+        run: pytest -q -m "not e2e"
+
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r requirements.txt
+
+  frontend:
+    name: Frontend gate (npm ci, typecheck, build, npm audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies (lockfile)
+        run: npm ci
+
+      - name: Typecheck (tsc --noEmit)
+        run: npm run typecheck
+
+      - name: Production build (next build)
+        run: npm run build
+
+      # Порог намеренно critical, а не high: известная транзитивная postcss (<=8.5.22)
+      # вложена в next 15.5.31 (docs/SECURITY_AUDIT.md §9) и лечится только
+      # `npm audit fix --force` (next@16 — breaking major). Moderate/high остаются
+      # видны в логе аудита, но первый прогон CI в GitHub Actions завершается exit 0.
+      - name: Dependency audit (npm audit, critical+)
+        run: npm audit --audit-level=critical

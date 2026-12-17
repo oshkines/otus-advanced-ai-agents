@@ -45,8 +45,18 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 | `OPENROUTER_API_KEY` | Ключ OpenRouter (если `LLM_PROVIDER=openrouter`) | нет |
 | `LLM_BASE_URL` | Переопределение base URL провайдера | нет |
 | `LLM_MODEL` / `LLM_FALLBACK_MODEL` | Дефолтные модели, если строки в `ai_instructions` нет | нет |
+| `ENV_MODE` | `development` (по умолчанию) или `production`: в production отключены `/docs`, `/redoc`, `/openapi.json` | нет |
+| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; пусто — открытый режим | нет |
 
 Секреты в логи не попадают: DSN печатается в маскированном виде (`mask_dsn`), ключи — никогда.
+
+Эксплуатационные пробы (вне `/api/v1`, без API-ключа, в OpenAPI не публикуются):
+`GET /healthz` → `200 {"status": "ok"}` (живость процесса, БД не трогает);
+`GET /readyz` → `200 {"status": "ok"}` после `SELECT 1` к PostgreSQL, при недоступной БД —
+`503 {"detail": {"code": "db_unavailable", ...}}`. Все ответы API получают заголовки
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
+Если задана `API_ACCESS_KEY`, запросы к `/api/v1/*` без совпадающего заголовка `X-API-Key`
+получают `401 {"detail": {"code": "unauthorized", ...}}` (`OPTIONS`-preflight пропускается).
 
 ## 2. Общие соглашения
 
@@ -57,6 +67,10 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 * Денежные суммы — числа с плавающей точкой в рублях (`NUMERIC(10,2)` → `float`).
 * Лишние поля во входных моделях запрещены (`extra="forbid"` → `422`), в ответах LLM — отбрасываются.
 * `null` допустим для всех необязательных полей; отсутствие поля в `PATCH` = «не менять».
+* Обязательные по смыслу строки не могут состоять из одних пробелов: `VacancyCreate.source`,
+  `VacancyCreate.title`, `VacancyPatch.title`, `RzhdTicketCreate.direction_from`/`direction_to`,
+  `ClassifyPreviewRequest.text` → `422` (пробелы по краям срезаются; проверка `_require_non_blank`,
+  покрыта `tests/test_blind_spots.py`).
 
 ### 2.2. Конверт ошибок
 
