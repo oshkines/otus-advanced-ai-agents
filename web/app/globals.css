@@ -72,11 +72,20 @@
 }
 
 @layer base {
+  /*
+   * Страховка от горизонтальной прокрутки на узких экранах (375px, G4):
+   * контентные компоненты уже режут длинные строки (`min-w-0` / `break-all` /
+   * `break-words`), а корень не даёт случайному overflow-элементу распереть
+   * документ шире viewport.
+   */
   html {
     color-scheme: dark;
+    overflow-x: hidden;
   }
 
   body {
+    max-width: 100%;
+    overflow-x: hidden;
     font-family: var(--font-sans);
   }
 

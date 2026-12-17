@@ -23,7 +23,7 @@ export function CoreCard({ config, sourceId, generatedAtIso }: CoreCardProps): R
       className="col-span-12 lg:col-span-6 lg:row-span-2"
       footer={`Снимок: ${formatTimestamp(generatedAtIso)} · источник: ${sourceId}`}
     >
-      <p className="text-xl font-semibold tracking-tight lg:text-2xl">{core.name}</p>
+      <p className="break-words text-xl font-semibold tracking-tight lg:text-2xl">{core.name}</p>
       <p className="mt-1 text-sm text-muted">
         {core.target_platform ?? "target_platform: —"}
       </p>

@@ -79,7 +79,7 @@ export function BentoCard({
    * `--color-muted` на `--color-surface` остаётся 5.7:1 (AA).
    */
   const classes = cn(
-    "flex h-full flex-col rounded-bento border p-4 shadow-sm",
+    "flex h-full min-w-0 max-w-full flex-col rounded-bento border p-4 shadow-sm",
     inactive ? "cursor-not-allowed border-border/60 bg-surface" : "border-border bg-surface",
     targetHref === undefined
       ? null
@@ -104,9 +104,11 @@ export function BentoCard({
           </span>
         )}
       </div>
-      <div className="mt-3 flex-1 text-sm">{children}</div>
+      <div className="mt-3 min-w-0 flex-1 text-sm">{children}</div>
       {footer === undefined ? null : (
-        <div className="mt-3 border-t border-line/70 pt-2 text-[11px] text-muted">{footer}</div>
+        <div className="mt-3 min-w-0 break-words border-t border-line/70 pt-2 text-[11px] text-muted">
+          {footer}
+        </div>
       )}
     </>
   );

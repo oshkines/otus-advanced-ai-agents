@@ -27,7 +27,12 @@ export function Topbar({ title, subtitle, trailing }: TopbarProps): ReactElement
         <h1 className="text-2xl font-bold leading-8 tracking-tight">{title}</h1>
         <p className="mt-1 text-sm leading-5 text-muted">{subtitle}</p>
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      {/*
+       * `min-w-0 max-w-full` + `flex-wrap`: на 375px длинная деталь статуса API
+       * (URL + задержка + БД) переносится внутри бейджа, а не распирает шапку
+       * шире viewport (G4: scrollWidth <= clientWidth).
+       */}
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         {trailing ?? null}
         <CosmosFullscreenButton />
       </div>
