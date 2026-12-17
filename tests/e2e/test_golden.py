@@ -32,6 +32,7 @@ import re
 import socket
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -61,6 +62,11 @@ SCAN_MODES: tuple[str, ...] = ("full", "headers", "skip")
 # Форма /email ходит в Route Handler Next.js (`/api/ai/classify-preview`), который
 # проксирует вызов в FastAPI (`/api/v1/ai/classify-preview`) — перехватываем оба.
 AI_ENDPOINT_PATTERN: re.Pattern[str] = re.compile(r"/api/(?:v1/)?ai/classify-preview$")
+
+# Явное сохранение скриншотов: `pytest-playwright` вычищает свою выходную папку
+# (`--output=docs/e2e-artifacts`) у PASSED-тестов, поэтому golden-сценарии сами
+# кладут кадры в `docs/e2e-artifacts/` — доказательства коммитятся с README.
+ARTIFACTS_DIR: Path = Path(__file__).resolve().parents[2] / "docs" / "e2e-artifacts"
 
 # Враждебные данные для G4: HTML-теги и JS в полях ответа AI-эндпоинта.
 XSS_SUMMARY: str = "<script>alert('xss')</script> и <img src=x onerror=alert(1)>"
@@ -296,6 +302,9 @@ def test_g1_dashboard_api_badge_and_mail_folders(
         assert "Список папок появится" in folders_text
         assert "MOCK-счётчики" in card(page, "api-mail-card").inner_text()
 
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS_DIR / "g1-dashboard.png"), full_page=True)
+
     assert page_errors == [], f"ошибки на странице дашборда: {page_errors}"
 
 
@@ -352,6 +361,9 @@ def test_g2_email_folders_and_counters(
             counter_text = card(page, test_id).inner_text()
             assert "—" in counter_text, f"{test_id}: нет прочерка в fallback ({counter_text!r})"
             assert not re.search(r"\d", counter_text), f"{test_id}: в fallback не должно быть чисел"
+
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS_DIR / "g2-email-folders.png"), full_page=True)
 
     assert page_errors == [], f"ошибки на странице /email: {page_errors}"
 
@@ -426,6 +438,9 @@ def test_g3_ai_classification_verdict(
         assert href.startswith(("http://", "https://")), f"небезопасная ссылка в вердикте: {href!r}"
         assert links.first.get_attribute("rel") == "noreferrer"
 
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS_DIR / "g3-ai-verdict.png"), full_page=True)
+
     assert page_errors == [], f"ошибки на странице /email: {page_errors}"
 
 
@@ -488,6 +503,11 @@ def test_g4_xss_payload_rendered_as_text_and_no_horizontal_scroll(
     assert link.get_attribute("rel") == "noreferrer"
 
     assert page_errors == [], f"пейлоад исполнился или дал JS-ошибку: {page_errors}"
+
+    # Кадр снимается на /email до перехода на главную: на скриншоте виден
+    # XSS-пейлоад, отрисованный текстом, на viewport 375px.
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS_DIR / "g4-mobile-375px.png"), full_page=True)
 
     goto(page, f"{base_url}/")
     assert_no_horizontal_scroll(page)

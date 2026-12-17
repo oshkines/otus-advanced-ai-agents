@@ -1,0 +1,14 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.12.14, pytest-8.4.2, pluggy-1.7.0 -- D:\Soft\_Course ╚╚ └ухэЄ√\gitLesson\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\Soft\_Course ╚╚ └ухэЄ√\gitLesson
+configfile: pytest.ini
+plugins: anyio-4.15.1, platformdirs-4.15.1, playwright-0.10.0
+collecting ... collected 4 items
+
+tests/e2e/test_golden.py::test_g1_dashboard_api_badge_and_mail_folders[chromium] PASSED [ 25%]
+tests/e2e/test_golden.py::test_g2_email_folders_and_counters[chromium] PASSED [ 50%]
+tests/e2e/test_golden.py::test_g3_ai_classification_verdict[chromium] PASSED [ 75%]
+tests/e2e/test_golden.py::test_g4_xss_payload_rendered_as_text_and_no_horizontal_scroll[chromium] PASSED [100%]
+
+============================= 4 passed in 14.32s ==============================

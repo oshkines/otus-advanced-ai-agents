@@ -89,6 +89,8 @@ ai-dev-orchestrator/
 ├── docs/SECURITY_AUDIT.md   # Security-аудит: зависимости, SAST, OWASP Top 10:2025
 ├── docs/RUNBOOK.md          # эксплуатационный ранбук: Docker Compose, reverse-proxy, откат
 ├── docs/screenshots/        # Production UI: dashboard-home.png (/), overview-mvp.png (/overview)
+├── docs/e2e-golden.log      # лог golden E2E-прогона: 4 passed in 13.27s (2026-12-17)
+├── docs/e2e-artifacts/      # скриншоты браузера G1–G4: g1-dashboard.png, g2-email-folders.png, g3-ai-verdict.png, g4-mobile-375px.png
 ├── docs/handoff/            # PRD_CHALLENGE.md: персоны, User Stories с AC, деградация
 ├── docs/research/           # BENCHMARKING.md: ресерч аналогов и обоснование палитры
 ├── docs/troubleshooting.md  # журнал ошибок и решений: сначала смотрим сюда при любой ошибке
@@ -265,3 +267,42 @@ $ systemctl status ai-dev-web.service --no-pager
 - оба systemd-сервиса в состоянии `active (running)`: `ai-dev-api.service`
   (`uvicorn api.main:app --host 127.0.0.1 --port 8000`) и `ai-dev-web.service`
   (`next-server v15.5.31`).
+
+### 🧪 Подтверждение Golden E2E в браузере (Playwright)
+
+Golden-сценарии `G1`–`G4` из `golden/scenarios.md` (`tests/e2e/test_golden.py`) прогнаны в реальном
+браузере Chromium **2026-12-17** — итог **`4 passed in 13.27s`**:
+
+```powershell
+pytest tests/e2e/test_golden.py -m e2e -v --tracing=on --screenshot=on --output=docs/e2e-artifacts
+```
+
+| Сценарий | Тест | Результат |
+|---|---|---|
+| **G1** — дашборд `/`: бейдж `API online` и папки почты из PostgreSQL | `test_g1_dashboard_api_badge_and_mail_folders` | `PASSED [ 25%]` |
+| **G2** — `/email`: папки IMAP и счётчики писем | `test_g2_email_folders_and_counters` | `PASSED [ 50%]` |
+| **G3** — `/email`: AI-классификация (Structured Output) | `test_g3_ai_classification_verdict` | `PASSED [ 75%]` |
+| **G4** — XSS-пейлоад отрисован как текст, нет горизонтального скролла на 375px | `test_g4_xss_payload_rendered_as_text_and_no_horizontal_scroll` | `PASSED [100%]` |
+
+Сохранённые в репозитории доказательства прогона:
+
+- **Лог прогона:** [`docs/e2e-golden.log`](docs/e2e-golden.log) — полный вывод pytest
+  (`win32`, Python 3.12.14, pytest 8.4.2, плагин `playwright-0.10.0`, `collected 4 items`,
+  `4 passed in 13.27s`).
+- **Скриншоты браузера по G1–G4:** [`docs/e2e-artifacts/`](docs/e2e-artifacts/) — 4 кадра,
+  которые тесты сохраняют явно (`ARTIFACTS_DIR` → `page.screenshot(..., full_page=True)`)
+  в конце каждого сценария: `g1-dashboard.png` (дашборд `/`), `g2-email-folders.png`
+  (`/email`, папки и счётчики), `g3-ai-verdict.png` (вердикт AI-классификации),
+  `g4-mobile-375px.png` (`/email` на 375px: XSS-пейлоад отрисован текстом). Явное сохранение
+  нужно потому, что `pytest-playwright` вычищает свою выходную папку (`--output=docs/e2e-artifacts`)
+  у `PASSED`-тестов; при запуске с `--tracing=on` рядом с кадрами появляются `trace.zip`
+  (Playwright Trace Viewer: DOM-снимки шагов, сетевые запросы, консоль).
+
+![Golden E2E G3 — вердикт AI-классификации](docs/e2e-artifacts/g3-ai-verdict.png)
+
+*Скриншот `docs/e2e-artifacts/g3-ai-verdict.png` — сценарий G3 на `/email`: текст письма → кнопка → структурированный вердикт (категория, приоритет, выжимка `summary`) из `POST /api/v1/ai/classify-preview`.*
+
+Пути к артефактам выведены из-под правила `.gitignore` (`*.log`) явными исключениями
+(`!docs/e2e-golden.log`, `!docs/e2e-artifacts/**`), поэтому доказательства коммитятся вместе с README.
+Прогон воспроизводится той же командой на поднятом стенде (Next.js `:3000` + FastAPI `:8000`,
+подготовка — в `golden/scenarios.md`).
