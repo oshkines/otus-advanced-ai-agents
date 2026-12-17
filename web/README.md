@@ -29,8 +29,8 @@ npm run start:prod   # next start без фиксированного порта
 | `DASHBOARD_SOURCE` | `file-config` | ветка B: `http-api` |
 | `BUILD_STANDALONE` | не задана | `1` → `output: "standalone"` для Docker/TimeWeb |
 | `PORT` | `3000` | порт для `start:prod` (TimeWeb Cloud, Vercel — автоматически) |
-| `API_ACCESS_KEY` | не задана | серверный ключ `X-API-Key` для Server Components и Route Handlers (в браузерный бандл не попадает) |
-| `OPERATOR_PASSWORD` | не задана (fail-closed) | пароль оператора: закрывает прокси `/api/backend/**` и `/api/ai/**`; вход — `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256). Для локальной разработки — `dev-operator-password` (`.env.example`), на VPS обязательна замена (`docs/RUNBOOK.md` §2) |
+| `API_ACCESS_KEY` | не задана | серверный ключ `X-API-Key` для Server Components и Route Handlers (в браузерный бандл не попадает); плейсхолдер `CHANGE_ME` считается незаданным |
+| `OPERATOR_PASSWORD` | не задана (fail-closed) | пароль оператора: закрывает прокси `/api/backend/**` и `/api/ai/**`; вход — `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256). В `.env.example` плейсхолдер `CHANGE_ME` (считается незаданным → 401); для локальной разработки/e2e задайте своё значение (например, `test-e2e-password`), на VPS обязательна замена (`docs/RUNBOOK.md` §2) |
 
 Секреты фронтенд читает только на сервере (Route Handlers / Server Components):
 префикса `NEXT_PUBLIC_` у них нет, в браузерный бандл они не инлайнятся.

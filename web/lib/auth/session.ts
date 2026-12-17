@@ -31,9 +31,39 @@ const TOKEN_VERSION = "v1";
 const SIGNING_CONTEXT = "nav-operator-session-v1";
 const PASSWORD_CONTEXT = "nav-operator-password-v1";
 
+/** Плейсхолдеры из `.env.example`: не являются паролем/ключом (fail-closed). */
+const PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set(["CHANGE_ME"]);
+
+let placeholderWarningLogged = false;
+
+function isPlaceholderSecret(value: string): boolean {
+  return PLACEHOLDER_SECRETS.has(value.toUpperCase());
+}
+
+function warnPlaceholderSecret(name: string): void {
+  if (placeholderWarningLogged) {
+    return;
+  }
+  placeholderWarningLogged = true;
+  console.warn(
+    `[auth] ${name} содержит плейсхолдер CHANGE_ME — значение считается незаданным ` +
+      "(fail-closed: вход оператора и прокси закрыты). Задайте реальный секрет в окружении.",
+  );
+}
+
+/** Читает секрет из окружения: пусто/пробелы и `CHANGE_ME` → пустая строка. */
+function readSecretEnv(name: string): string {
+  const raw = (process.env[name] ?? "").trim();
+  if (raw.length > 0 && isPlaceholderSecret(raw)) {
+    warnPlaceholderSecret(name);
+    return "";
+  }
+  return raw;
+}
+
 /** Пароль оператора из окружения; пустая строка = доступ полностью запрещён. */
 export function getOperatorPassword(): string {
-  return (process.env.OPERATOR_PASSWORD ?? "").trim();
+  return readSecretEnv("OPERATOR_PASSWORD");
 }
 
 /** Ключ HMAC для подписи токенов сессии; `null` — `OPERATOR_PASSWORD` не задан. */
@@ -42,7 +72,7 @@ function getSigningKey(): Buffer | null {
   if (password.length === 0) {
     return null;
   }
-  const accessKey = (process.env.API_ACCESS_KEY ?? "").trim();
+  const accessKey = readSecretEnv("API_ACCESS_KEY");
   const material = accessKey.length > 0 ? `${password}\u0000${accessKey}` : password;
   return createHmac("sha256", SIGNING_CONTEXT).update(material, "utf8").digest();
 }

@@ -32,7 +32,7 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 
 Значение из `.env` **дополняет** дефолтный список (`DEFAULT_CORS_ORIGINS` в `api/main.py`),
 а не заменяет его. Разрешены методы `GET, POST, PATCH, DELETE, OPTIONS`, заголовки — любые,
-`max_age=600`. Preflight `OPTIONS` обрабатывается middleware, авторизации в MVP нет.
+`max_age=600`. Preflight `OPTIONS` обрабатывается middleware; запросы к `/api/v1/*` защищены `X-API-Key` (§1.2, §2.2).
 
 В продакшн-деплое (см. `docs/RUNBOOK.md` §2, §4) обязательно указывается публичный
 origin дашборда, иначе браузер заблокирует preflight интерактивных форм:
@@ -53,8 +53,8 @@ API_CORS_ORIGINS=https://dashboard.example.com
 | `LLM_BASE_URL` | Переопределение base URL провайдера | нет |
 | `LLM_MODEL` / `LLM_FALLBACK_MODEL` | Дефолтные модели, если строки в `ai_instructions` нет | нет |
 | `ENV_MODE` | `development` (по умолчанию) или `production`: в production отключены `/docs`, `/redoc`, `/openapi.json` | нет |
-| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; пусто — открытый режим | нет |
-| `OPERATOR_PASSWORD` | Пароль оператора дашборда (только `web`): закрывает серверные прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) сессией `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256); в `.env.example` дефолт `dev-operator-password` — на VPS обязательна замена; пусто — fail-closed (`401`) | да на VPS |
+| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; плейсхолдер `CHANGE_ME` считается незаданным; пусто — открытый режим в development, в `ENV_MODE=production` без валидного ключа `/api/v1/*` → `401` (fail-closed) | нет |
+| `OPERATOR_PASSWORD` | Пароль оператора дашборда (только `web`): закрывает серверные прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) сессией `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256); в `.env.example` плейсхолдер `CHANGE_ME` (считается незаданным) — на VPS обязательна замена; пусто/`CHANGE_ME` — fail-closed (`401`) | да на VPS |
 
 Секреты в логи не попадают: DSN печатается в маскированном виде (`mask_dsn`), ключи — никогда.
 
@@ -90,7 +90,7 @@ API_CORS_ORIGINS=https://dashboard.example.com
 
 | HTTP | `code` | Причина |
 |---|---|---|
-| 401 | `unauthorized` | Задана `API_ACCESS_KEY`, а заголовок `X-API-Key` отсутствует/не совпал (ответ с `WWW-Authenticate: ApiKey`) |
+| 401 | `unauthorized` | Задана `API_ACCESS_KEY` (или включён `ENV_MODE=production`), а заголовок `X-API-Key` отсутствует/не совпал (ответ с `WWW-Authenticate: ApiKey`) |
 | 404 | `not_found` | Строки с таким `id` нет (или её скрывает RLS) |
 | 422 | — (FastAPI default) | Нарушение Pydantic-схемы: `[{"loc": [...], "msg": ..., "type": ...}]` |
 | 502 | `llm_unavailable` | Основная и резервная модели не ответили (таймаут/5xx/битый JSON) |
@@ -99,6 +99,11 @@ API_CORS_ORIGINS=https://dashboard.example.com
 
 `422` оставлен в «родном» формате FastAPI: его генерирует валидатор до входа в обработчик,
 и переупаковка сломала бы машинную обработку на фронтенде.
+
+Серверный прокси Next.js (`web/lib/api/server-proxy.ts`) при `401` от FastAPI (несовпадение
+`API_ACCESS_KEY` или плейсхолдер `CHANGE_ME` в production) отдаёт браузеру
+`502 {"detail":{"code":"api_key_mismatch","message":...}}`, чтобы UI не принимал это
+за истёкшую сессию оператора и не зацикливал модалку входа.
 
 Текст `message` не раскрывает внутренних подробностей: внутренние пути файловой
 системы, DSN и сырые тексты исключений LLM-провайдера остаются в логе сервера
@@ -872,7 +877,7 @@ RLS сам отфильтрует выключенные). Аккаунтов н
 | 34 | `test_ai_classify_preview_validation` | пустой `text`, вакансия без названия, `extra` поле → `422` |
 | 35 | `test_openapi_contains_all_endpoints` | `/openapi.json` содержит все пути `/api/v1/*` |
 
-Тесты «слепых зон» (`tests/test_blind_spots.py`, 35 тестов) дополняют контракт границами,
+Тесты «слепых зон» (`tests/test_blind_spots.py`, 38 тестов) дополняют контракт границами,
 error paths и безопасностью:
 
 | # | Тест | Что фиксирует контракт |
@@ -912,8 +917,11 @@ error paths и безопасностью:
 | 33 | `test_unhandled_exception_returns_500_envelope_without_details` | необработанная ошибка → `500 internal_error` без деталей |
 | 34 | `test_llm_unavailable_error_does_not_leak_provider_details` | `502 llm_unavailable` без текста ошибки провайдера |
 | 35 | `test_llm_unavailable_log_masks_secrets` | лог `[api] LLM недоступна` маскирует `sk-…`, `Bearer …`, `token=…`, `api_key=…` (`capsys`) |
+| 36 | `test_change_me_placeholder_secret_is_treated_as_unset` | плейсхолдер `CHANGE_ME` в `API_ACCESS_KEY`/ключе LLM считается незаданным |
+| 37 | `test_production_without_valid_api_key_is_fail_closed` | `ENV_MODE=production` + `CHANGE_ME`/пусто → `/api/v1/*` = `401`, пробы `/healthz`/`/readyz` = `200` |
+| 38 | `test_startup_log_masks_secrets_in_exception_text` | `_startup` маскирует `sk-…`/`Bearer …` в тексте исключения (`mask_secrets`) |
 
-Факт прогона: `70 passed` (35 TDD + 35 слепых зон), exit code `0` (см. `pytest.ini`, запуск
+Факт прогона: `73 passed` (35 TDD + 38 слепых зон), exit code `0` (см. `pytest.ini`, запуск
 `python -m pytest`).
 
 Запуск:
@@ -963,17 +971,26 @@ export async function getDashboardSummary(signal?: AbortSignal) {
   `POST /api/auth/login` с `{ "password": "<OPERATOR_PASSWORD>" }` выставляет
   `httpOnly` cookie `nav_operator_session` (HMAC-SHA256, `sameSite=lax`); без неё
   прокси отвечает `401 {"detail":{"code":"unauthorized","message":...}}` без
-  обращения к FastAPI. Пустой `OPERATOR_PASSWORD` — fail-closed (`401`). В
-  non-production дополнительно принимается заголовок `X-Operator-Password`
-  (для e2e/CI). `POST /api/auth/logout` очищает cookie. При `401` в браузере
-  открывается модалка входа (`web/components/auth/OperatorLoginModal.tsx`).
+  обращения к FastAPI. Пустой `OPERATOR_PASSWORD` и плейсхолдер `CHANGE_ME` —
+  fail-closed (`401`). В non-production дополнительно принимается заголовок
+  `X-Operator-Password` (для e2e/CI). `POST /api/auth/logout` очищает cookie. При
+  `401` в браузере открывается модалка входа (`web/components/auth/OperatorLoginModal.tsx`).
+* `401` от FastAPI в прокси (`API_ACCESS_KEY` не совпадает у `api` и `web` либо
+  плейсхолдер `CHANGE_ME`) транслируется в `502 {"detail":{"code":"api_key_mismatch",...}}` —
+  браузер не получает `401`, поэтому модалка входа оператора не зацикливается.
 * `web/app/api/backend/[...path]/route.ts` пропускает только сегменты
   `[A-Za-z0-9._-]` и итоговый путь `^/api/v1/<сегмент>(/<сегмент>)*$` (защита от
   path traversal через `%2F`), иначе `400 invalid_request` / `404 not_found`.
 * In-memory rate limiter по IP в `web/lib/api/server-proxy.ts`: 15 запросов/мин на
   `/api/ai/classify-preview` и `/api/backend/api/v1/mail/sync-folders` → при
   превышении `429 {"detail":{"code":"rate_limited",...}}` + заголовок `Retry-After`;
-  отдельный лимит 10/мин на `POST /api/auth/login` (перебор пароля).
+  отдельный лимит 10/мин на `POST /api/auth/login` (перебор пароля). IP берётся из
+  `X-Real-IP` (перезаписывается reverse-proxy) либо из последнего валидного элемента
+  `X-Forwarded-For` — левый (клиентский) элемент не используется. Размер карты лимитов
+  ограничен `RATE_LIMIT_MAX_BUCKETS = 2000` с O(1)-вытеснением старейшей записи.
+* Unit-тесты слоя безопасности Next.js — `web/tests/security-proxy.test.mjs`
+  (`node --test`, встроенный раннер, без новых npm-пакетов): сессия оператора, path
+  traversal, rate limiter (15/мин → `429`, предел размера карты), `clientIp`, `401 → 502`.
 * Типы генерируются из `http://127.0.0.1:8000/openapi.json` (`openapi-typescript`), ручное
   дублирование схем запрещено — единственный источник истины находится в `api/main.py`.
 * Баннер `PartialBanner`/`OfflineBanner` включается по `database.status` из `/health`.

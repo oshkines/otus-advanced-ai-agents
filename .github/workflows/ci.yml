@@ -2,7 +2,7 @@
 #
 # Триггеры: каждый pull_request и push в main/master.
 # Backend-гейт:  ruff (lint + SAST-правила S/BLE) → pytest (unit, без e2e) → pip-audit.
-# Frontend-гейт: npm ci (по package-lock.json) → typecheck → build → npm audit (critical+).
+# Frontend-гейт: npm ci (по package-lock.json) → node --test (safe-слой) → typecheck → build → npm audit (critical+).
 # Порог critical: транзитивная postcss в next 15.5.31 закрывается только мажором next 16
 # (docs/SECURITY_AUDIT.md §9), поэтому moderate/high-находки логируются, но не роняют CI.
 # Секреты не требуются: тесты подменяют БД и LLM фейками (tests/test_api_tdd.py).
@@ -54,7 +54,7 @@ jobs:
         run: pip-audit -r requirements.txt
 
   frontend:
-    name: Frontend gate (npm ci, typecheck, build, npm audit)
+    name: Frontend gate (npm ci, node --test, typecheck, build, npm audit)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -74,6 +74,11 @@ jobs:
 
       - name: Install dependencies (lockfile)
         run: npm ci
+
+      # Легковестные unit-тесты слоя безопасности Next.js (встроенный node --test,
+      # без новых npm-пакетов): сессия оператора, path traversal, rate limiter.
+      - name: Security unit tests (node --test)
+        run: node --test tests/security-proxy.test.mjs
 
       - name: Typecheck (tsc --noEmit)
         run: npm run typecheck

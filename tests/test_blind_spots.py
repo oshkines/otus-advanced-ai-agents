@@ -819,7 +819,7 @@ def test_swagger_enabled_in_development_and_disabled_in_production() -> None:
 
     async def scenario() -> None:
         dev_app = build_app(gateway=FakeGateway())
-        prod_app = build_app(gateway=FakeGateway(), env_mode="production")
+        prod_app = build_app(gateway=FakeGateway(), env_mode="production", api_access_key=TEST_API_KEY)
         async with client_for(dev_app) as client:
             dev_docs = await client.get("/docs")
             dev_redoc = await client.get("/redoc")
@@ -830,7 +830,7 @@ def test_swagger_enabled_in_development_and_disabled_in_production() -> None:
             prod_openapi = await client.get("/openapi.json")
             prod_healthz = await client.get("/healthz")
             prod_readyz = await client.get("/readyz")
-            prod_api = await client.get(f"{API_PREFIX}/health")
+            prod_api = await client.get(f"{API_PREFIX}/health", headers={API_KEY_HEADER: TEST_API_KEY})
 
         assert dev_docs.status_code == 200
         assert dev_redoc.status_code == 200
@@ -916,6 +916,63 @@ def test_api_key_guards_api_v1_but_not_health_probes() -> None:
         assert preflight.status_code == 200, "CORS-preflight не должен требовать ключ"
 
     run(scenario)
+
+
+def test_change_me_placeholder_secret_is_treated_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Плейсхолдер `CHANGE_ME` из `.env.example` не считается секретом (fail-closed)."""
+
+    monkeypatch.setenv("API_ACCESS_KEY", "CHANGE_ME")
+    monkeypatch.setenv("ENV_DEEPSEEK_API_KEY", "change_me")
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    settings = api.ApiSettings.from_env(load_env=False)
+
+    assert settings.api_access_key == ""
+    assert settings.api_key == ""
+    assert settings.ready is False
+    assert api.clean_secret("  CHANGE_ME  ") == ""
+    assert api.clean_secret("unit-test-access-key") == "unit-test-access-key"
+
+
+def test_production_without_valid_api_key_is_fail_closed() -> None:
+    """`ENV_MODE=production` без валидного `API_ACCESS_KEY` (пусто/`CHANGE_ME`) → 401."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(), env_mode="production", api_access_key="CHANGE_ME")
+        async with client_for(app) as client:
+            blocked = await client.get(f"{API_PREFIX}/vacancies")
+            blocked_health = await client.get(f"{API_PREFIX}/health")
+            probe_healthz = await client.get("/healthz")
+            probe_readyz = await client.get("/readyz")
+
+        for response in (blocked, blocked_health):
+            assert_json_error(response, 401)
+            assert error_code(response) == "unauthorized"
+        assert probe_healthz.status_code == 200, "проба /healthz не должна требовать ключ"
+        assert probe_readyz.status_code == 200, "проба /readyz не должна требовать ключ"
+
+    run(scenario)
+
+
+def test_startup_log_masks_secrets_in_exception_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`_startup` маскирует секреты в `print(...)` при сбое создания LLM-клиента."""
+    secret = "sk-live-startup-secret-123"
+
+    def _broken_llm(settings: Any) -> Any:
+        raise RuntimeError(f"клиент не создан: Bearer {secret}")
+
+    monkeypatch.setattr(api, "OpenRouterLlmClient", _broken_llm)
+    settings = api.ApiSettings(api_key="unit-test-key", database_url="")
+
+    async def scenario() -> None:
+        app = api.FastAPI()
+        await api._startup(app, settings)
+
+    run(scenario)
+    captured = capsys.readouterr()
+    assert secret not in captured.out, "секрет из исключения не должен попадать в лог"
+    assert "***" in captured.out, "маска mask_secrets должна быть применена к тексту исключения"
 
 
 def test_api_key_protects_legacy_health_route_under_api_v1() -> None:

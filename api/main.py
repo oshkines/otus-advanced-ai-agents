@@ -24,7 +24,9 @@
   security-заголовков (``X-Content-Type-Options``, ``X-Frame-Options``, ``Referrer-Policy``);
   при ``ENV_MODE=production`` публичные ``/docs``, ``/redoc``, ``/openapi.json`` отключены;
   при заданной ``API_ACCESS_KEY`` все запросы к ``/api/v1/*`` требуют заголовок
-  ``X-API-Key`` (иначе 401 ``unauthorized``), без неё — открытый режим для разработки.
+  ``X-API-Key`` (иначе 401 ``unauthorized``), без неё — открытый режим для разработки;
+  в ``ENV_MODE=production`` без валидного ключа (пусто или плейсхолдер ``CHANGE_ME``)
+  действует fail-closed: ``/api/v1/*`` отвечает 401.
 
 Особенности хранения (у роли API нет прав DDL, см. ``docs/api_spec.md`` §2.4):
 
@@ -203,6 +205,16 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# Плейсхолдеры из ``.env.example``: не являются секретом и считаются незаданным значением.
+_SECRET_PLACEHOLDERS: frozenset[str] = frozenset({"CHANGE_ME"})
+
+
+def clean_secret(value: str) -> str:
+    """Нормализует секрет из окружения: пусто/пробелы и ``CHANGE_ME`` → незадано."""
+    cleaned = value.strip()
+    return "" if cleaned.upper() in _SECRET_PLACEHOLDERS else cleaned
+
+
 def mask_secrets(text: str) -> str:
     """Маскирует секреты в тексте лога: ``sk-…``, ``Bearer …``, ``token=…``, ``api_key=…``.
 
@@ -313,8 +325,8 @@ class ApiSettings:
 
     @property
     def api_key_required(self) -> bool:
-        """``True``, если в окружении задана ``API_ACCESS_KEY`` (защита ``/api/v1/*``)."""
-        return bool(self.api_access_key)
+        """``True``, если задан ``API_ACCESS_KEY`` или включён production (fail-closed)."""
+        return bool(self.api_access_key) or self.is_production
 
     @property
     def ready(self) -> bool:
@@ -351,7 +363,7 @@ class ApiSettings:
         values: dict[str, Any] = {
             "provider": provider,
             "base_url": str(os.environ.get("LLM_BASE_URL", "") or base_default).rstrip("/"),
-            "api_key": key.strip(),
+            "api_key": clean_secret(str(key)),
             "model": str(os.environ.get("LLM_MODEL", "") or model_default),
             "fallback_model": str(
                 os.environ.get("LLM_FALLBACK_MODEL", "") or fallback_default
@@ -375,9 +387,11 @@ class ApiSettings:
             "cors_origins": _cors_origins(),
             "version": API_VERSION,
             "env_mode": str(os.environ.get("ENV_MODE", "")).strip().lower() or "development",
-            "api_access_key": str(os.environ.get("API_ACCESS_KEY", "")).strip(),
+            "api_access_key": clean_secret(str(os.environ.get("API_ACCESS_KEY", ""))),
         }
         values.update({key_: value for key_, value in overrides.items() if value is not None})
+        for secret_field in ("api_key", "api_access_key"):
+            values[secret_field] = clean_secret(str(values.get(secret_field, "")))
         return cls(**values)
 
 
@@ -2919,6 +2933,17 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
     Сбой любого шага не валит сервис: ``/health`` покажет ``degraded``,
     эндпоинты данных вернут 503/502 — это осознанное поведение MVP.
     """
+    raw_access_key = str(os.environ.get("API_ACCESS_KEY", "")).strip()
+    if raw_access_key.upper() in _SECRET_PLACEHOLDERS:
+        print(
+            "[api] API_ACCESS_KEY содержит плейсхолдер CHANGE_ME — значение считается "
+            "незаданным (задайте реальный ключ в .env)"
+        )
+    if settings.is_production and not settings.api_access_key:
+        print(
+            "[api] ВНИМАНИЕ: ENV_MODE=production без валидного API_ACCESS_KEY — "
+            "/api/v1/* закрыт (401, fail-closed)"
+        )
     if settings.database_url:
         try:
             import asyncpg  # noqa: PLC0415 - опциональная тяжёлая зависимость
@@ -2933,7 +2958,7 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
         except Exception as exc:  # noqa: BLE001 - сеть/авторизация/нет пакета
             print(
                 f"[api] PostgreSQL недоступна ({settings.masked_dsn}): "
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {mask_secrets(str(exc))}"
             )
         else:
             app.state.pool = pool
@@ -2946,7 +2971,7 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
         try:
             app.state.llm = OpenRouterLlmClient(settings)
         except Exception as exc:  # noqa: BLE001 - нет пакета openai/битые настройки
-            print(f"[api] LLM-клиент не создан: {type(exc).__name__}: {exc}")
+            print(f"[api] LLM-клиент не создан: {type(exc).__name__}: {mask_secrets(str(exc))}")
         else:
             print(
                 f"[api] LLM провайдер {settings.provider} ({settings.base_url}), "
@@ -2977,7 +3002,8 @@ def _requires_api_key(request: Request, settings: ApiSettings) -> bool:
 
     Защищаются только ручки данных под ``/api/v1/*``: пробы ``/healthz`` и
     ``/readyz`` (см. :data:`PUBLIC_HEALTH_PATHS`), CORS-preflight ``OPTIONS`` и
-    документация остаются доступными. Без ``API_ACCESS_KEY`` режим открыт.
+    документация остаются доступными. Без ``API_ACCESS_KEY`` в development режим
+    открыт, а в production действует fail-closed: любой запрос к ``/api/v1/*`` → 401.
     """
     if not settings.api_key_required:
         return False
@@ -2988,6 +3014,9 @@ def _requires_api_key(request: Request, settings: ApiSettings) -> bool:
         return False
     if not (path == API_PREFIX or path.startswith(f"{API_PREFIX}/")):
         return False
+    if not settings.api_access_key:
+        # Production без валидного ключа (пусто или плейсхолдер CHANGE_ME) — fail-closed.
+        return True
     provided = request.headers.get(API_KEY_HEADER, "")
     # Сравнение постоянного времени: ключ не утекает по таймингу ответа.
     return not hmac.compare_digest(provided.encode("utf-8"), settings.api_access_key.encode("utf-8"))

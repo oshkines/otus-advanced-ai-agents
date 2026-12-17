@@ -16,7 +16,8 @@
     E2E_BASE_URL  — адрес фронтенда (по умолчанию http://127.0.0.1:3000);
     E2E_HEADED=1  — показать окно браузера (отладка);
     E2E_OPERATOR_PASSWORD — пароль оператора для POST /api/auth/login
-                            (по умолчанию дефолт из .env.example: dev-operator-password).
+                            (по умолчанию test-e2e-password; задайте тот же
+                            OPERATOR_PASSWORD в окружении web/).
 
 Авторизация: прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) закрыты сессией
 оператора, поэтому каждый golden-сценарий перед проверкой страниц логинится через
@@ -40,7 +41,6 @@ from playwright.sync_api import Browser, Page, Request, Route, sync_playwright
 DEFAULT_BASE_URL: str = "http://127.0.0.1:3000"
 DEFAULT_TIMEOUT_MS: int = 20_000
 OPERATOR_PASSWORD_ENV: str = "E2E_OPERATOR_PASSWORD"
-DEFAULT_OPERATOR_PASSWORD: str = "dev-operator-password"
 LOGIN_PATH: str = "/api/auth/login"
 # LLM-каскад: 15 с × 3 попытки × 2 модели + backoff — ждём вердикт с запасом.
 AI_TIMEOUT_MS: int = 150_000
@@ -214,15 +214,16 @@ def operator_login(page: Page, base_url: str) -> None:
 
     Прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) без сессии отвечают
     `401 unauthorized`, поэтому golden-сценарии авторизуются до открытия страниц.
-    Пароль берётся из `E2E_OPERATOR_PASSWORD` (дефолт — из `.env.example`).
+    Пароль берётся из `E2E_OPERATOR_PASSWORD` (дефолт — `test-e2e-password`).
     """
-    password = os.environ.get(OPERATOR_PASSWORD_ENV, DEFAULT_OPERATOR_PASSWORD).strip()
+    password = os.getenv("E2E_OPERATOR_PASSWORD", "test-e2e-password").strip()
     response = page.request.post(f"{base_url}{LOGIN_PATH}", data={"password": password})
     if response.status == 401:
         pytest.fail(
             f"POST {LOGIN_PATH} → 401: пароль оператора отклонён. "
             f"Сверьте {OPERATOR_PASSWORD_ENV} с OPERATOR_PASSWORD в окружении web/ "
-            "(дефолт локальной разработки — dev-operator-password)."
+            "(по умолчанию в e2e — test-e2e-password; пустое значение и "
+            "плейсхолдер CHANGE_ME отключены — fail-closed)."
         )
     assert response.ok, f"POST {LOGIN_PATH} → HTTP {response.status}: {response.text()[:200]}"
 
@@ -339,7 +340,7 @@ def test_g3_ai_classification_verdict(
     operator_login(page, base_url)
     goto(page, f"{base_url}/email")
     if api_state(page) != "online":
-        pytest.skip("G3 требует работающий FastAPI (бейдж API offline / fallback)")
+        pytest.fail("G3 требует работающий FastAPI (бейдж API offline / fallback)")
 
     form = page.locator('[data-testid="ai-classify-form"]').first
     form.wait_for(state="visible")

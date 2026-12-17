@@ -16,9 +16,9 @@ Closes #
 ### Тесты и линтеры
 
 - [ ] `.\.venv\Scripts\python.exe -m ruff check api/ agents/ tests/` → exit 0 (`E, F, I, S, BLE`, SAST-правила `S`/`BLE`)
-- [ ] `.\.venv\Scripts\python.exe -m pytest -q` → **70 passed**, exit 0 (без e2e)
+- [ ] `.\.venv\Scripts\python.exe -m pytest -q` → **73 passed**, exit 0 (без e2e)
 - [ ] e2e не затронуты, либо `pytest tests\e2e\test_golden.py -m e2e -v` прогнан на поднятом стенде
-- [ ] (при правках `web/`) `npm run typecheck` → exit 0 и `npm run build` → exit 0
+- [ ] (при правках `web/`) `node --test tests/security-proxy.test.mjs` → exit 0, `npm run typecheck` → exit 0 и `npm run build` → exit 0
 
 ### Security-аудит
 

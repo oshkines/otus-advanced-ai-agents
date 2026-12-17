@@ -123,9 +123,11 @@ export function getApiBaseUrl(): string {
  * Переменная без префикса `NEXT_PUBLIC_`: Next.js не инлайнит её в браузерный
  * бандл (в браузере значение всегда пустое), поэтому ключ не утекает в DevTools.
  * Пустая строка — открытый режим локальной разработки (бэкенд без `API_ACCESS_KEY`).
+ * Плейсхолдер `CHANGE_ME` из `.env.example` ключом не считается и не отправляется.
  */
 export function getApiAccessKey(): string {
-  return (process.env.API_ACCESS_KEY ?? "").trim();
+  const raw = (process.env.API_ACCESS_KEY ?? "").trim();
+  return raw.toUpperCase() === "CHANGE_ME" ? "" : raw;
 }
 
 /** `true`, когда код исполняется в браузере (а не в Server Component/Route Handler). */

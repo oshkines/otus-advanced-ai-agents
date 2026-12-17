@@ -26,7 +26,7 @@ cd web; npm run dev
 |---|---|---|
 | `E2E_BASE_URL` | адрес запущенного фронтенда (`npm run start:e2e` → порт 3100) | `http://127.0.0.1:3000` |
 | `E2E_HEADED` | `1` — показать окно браузера (отладка) | headless |
-| `E2E_OPERATOR_PASSWORD` | пароль оператора для `POST /api/auth/login` (должен совпадать с `OPERATOR_PASSWORD` в окружении `web/`) | `dev-operator-password` (дефолт `.env.example`) |
+| `E2E_OPERATOR_PASSWORD` | пароль оператора для `POST /api/auth/login` (должен совпадать с `OPERATOR_PASSWORD` в окружении `web/`) | `test-e2e-password` |
 
 Каждый сценарий перед проверкой страниц логинится через `POST /api/auth/login`:
 прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) закрыты сессией оператора
@@ -105,6 +105,9 @@ cd web; npm run dev
   а страница остаётся работоспособной. Пропуск допускается **только** при `llm_unavailable`
   или статусе `502` (недоступность внешнего LLM-провайдера): любые другие ошибки формы
   (`401`, `422`, `500`, таймаут ожидания вердикта) — это дефект, тест падает `pytest.fail`.
+* Если бейдж API показывает `offline` (`api_state != "online"`), сценарий G3 падает
+  `pytest.fail` (как G1/G2): запущенный FastAPI — обязательное условие сценария,
+  `SKIPPED` для этого случая не допускается.
 
 ---
 

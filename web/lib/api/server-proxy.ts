@@ -40,8 +40,8 @@ const RATE_LIMITED_PATHS: ReadonlySet<string> = new Set([
   "/api/v1/mail/sync-folders",
 ]);
 
-/** Предел размера карты лимитов, после которого истёкшие окна вычищаются. */
-const RATE_LIMIT_BUCKETS_SOFT_LIMIT = 5_000;
+/** Жёсткий предел размера карты лимитов: при переполнении вытесняется самая старая запись. */
+export const RATE_LIMIT_MAX_BUCKETS = 2_000;
 
 interface RateLimitBucket {
   windowStart: number;
@@ -56,17 +56,13 @@ export interface RateLimitResult {
   readonly retryAfterSec: number;
 }
 
-function pruneRateLimitBuckets(nowMs: number, windowMs: number): void {
-  for (const [key, bucket] of rateLimitBuckets) {
-    if (nowMs - bucket.windowStart >= windowMs) {
-      rateLimitBuckets.delete(key);
-    }
-  }
-}
-
 /**
  * Проверяет и учитывает запрос в окне `windowMs` (sliding window по началу окна).
  * Экспортируется, чтобы тем же лимитером пользовался `POST /api/auth/login`.
+ *
+ * Размер карты ограничен `RATE_LIMIT_MAX_BUCKETS`: при добавлении нового ключа
+ * поверх предела вытесняется самая старая запись (`Map` хранит порядок вставки),
+ * поэтому стоимость операции — O(1), а память не растёт от потока уникальных IP.
  */
 export function checkRateLimit(
   key: string,
@@ -74,33 +70,66 @@ export function checkRateLimit(
   windowMs: number = RATE_LIMIT_WINDOW_MS,
   nowMs: number = Date.now(),
 ): RateLimitResult {
-  if (rateLimitBuckets.size >= RATE_LIMIT_BUCKETS_SOFT_LIMIT) {
-    pruneRateLimitBuckets(nowMs, windowMs);
-  }
-  const bucket = rateLimitBuckets.get(key);
-  if (bucket === undefined || nowMs - bucket.windowStart >= windowMs) {
-    rateLimitBuckets.set(key, { windowStart: nowMs, count: 1 });
+  const existing = rateLimitBuckets.get(key);
+  if (existing !== undefined && nowMs - existing.windowStart < windowMs) {
+    if (existing.count >= limit) {
+      const remainingMs = existing.windowStart + windowMs - nowMs;
+      return { allowed: false, retryAfterSec: Math.max(1, Math.ceil(remainingMs / 1000)) };
+    }
+    existing.count += 1;
     return { allowed: true, retryAfterSec: 0 };
   }
-  if (bucket.count >= limit) {
-    const remainingMs = bucket.windowStart + windowMs - nowMs;
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil(remainingMs / 1000)) };
+  if (existing !== undefined) {
+    // Окно истекло: перевставляем запись, чтобы она считалась свежей в FIFO-порядке Map.
+    rateLimitBuckets.delete(key);
+  } else if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    const oldest = rateLimitBuckets.keys().next();
+    if (!oldest.done) {
+      rateLimitBuckets.delete(oldest.value);
+    }
   }
-  bucket.count += 1;
+  rateLimitBuckets.set(key, { windowStart: nowMs, count: 1 });
   return { allowed: true, retryAfterSec: 0 };
 }
 
-/** IP клиента для лимитера: первый адрес `X-Forwarded-For`, затем `X-Real-IP`. */
+const IPV4_PATTERN: RegExp = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const IPV6_PATTERN: RegExp = /^[0-9A-Fa-f:]+$/;
+
+/** Валидный IPv4/IPv6-адрес (без портов, зон и мусора). */
+function isValidIp(value: string): boolean {
+  if (value.length === 0 || value.length > 45) {
+    return false;
+  }
+  if (IPV4_PATTERN.test(value)) {
+    return value.split(".").every((octet) => Number(octet) <= 255);
+  }
+  return value.includes(":") && IPV6_PATTERN.test(value) && value.split("::").length <= 2;
+}
+
+/**
+ * IP клиента для лимитера.
+ *
+ * Левый элемент `X-Forwarded-For` подконтролен клиенту (через него можно
+ * подделать IP и обойти лимит), поэтому он не используется: сначала берётся
+ * `X-Real-IP` (его перезаписывает reverse-proxy), затем последний валидный
+ * адрес из `X-Forwarded-For` (его дописывает сам прокси), иначе `"direct"`.
+ */
 export function clientIp(request: NextRequest): string {
+  const realIp = (request.headers.get("x-real-ip") ?? "").trim();
+  if (isValidIp(realIp)) {
+    return realIp;
+  }
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded !== null) {
-    const first = (forwarded.split(",")[0] ?? "").trim();
-    if (first.length > 0) {
-      return first;
+    const chain = forwarded.split(",");
+    for (let index = chain.length - 1; index >= 0; index -= 1) {
+      const candidate = (chain[index] ?? "").trim();
+      if (isValidIp(candidate)) {
+        return candidate;
+      }
     }
   }
-  const realIp = (request.headers.get("x-real-ip") ?? "").trim();
-  return realIp.length > 0 ? realIp : "unknown";
+  return "direct";
 }
 
 function pathnameOf(path: string): string {
@@ -182,6 +211,21 @@ export async function proxyToApi(request: NextRequest, path: string): Promise<Re
     return NextResponse.json(
       { detail: { code: "api_unreachable", message: "FastAPI недоступен" } },
       { status: 503 },
+    );
+  }
+
+  if (upstream.status === 401) {
+    // FastAPI отклонил ключ прокси (`API_ACCESS_KEY` не совпадает у api и web):
+    // это не истёкшая сессия оператора, поэтому не отдаём 401 в браузер — иначе
+    // UI зациклит модалку входа оператора.
+    return NextResponse.json(
+      {
+        detail: {
+          code: "api_key_mismatch",
+          message: "FastAPI отклонил API-ключ прокси: проверьте API_ACCESS_KEY у api и web",
+        },
+      },
+      { status: 502 },
     );
   }
 

@@ -5,7 +5,7 @@
 - Backend API (ДЗ по FastAPI): спецификация `docs/api_spec.md`, сервер `api/main.py` (порт 8000,
   CORS для `localhost:3000` и стенда, роль `navigator_worker` + RLS), TDD-набор
   `tests/test_api_tdd.py` (35 тестов, БД/LLM подменены фейками) + тесты слепых зон
-  `tests/test_blind_spots.py` (35 тестов) — `python -m pytest` → **70 passed**, exit code 0.
+  `tests/test_blind_spots.py` (38 тестов) — `python -m pytest` → **73 passed**, exit code 0.
 - AI-фича `POST /api/v1/ai/classify-preview`: строгий Structured Output (Pydantic), бюджет
   `max_tokens` из `ai_instructions` (кап 1024), таймаут 15 с, 3 retry, fallback-модель,
   сохранение в `emails`/`valuable_spam`/`vacancies`.
@@ -14,8 +14,11 @@
 - Production-контур (`feat/production-ready`): сессия оператора дашборда (`OPERATOR_PASSWORD`,
   `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session`, HMAC-SHA256) закрывает
   серверный прокси Next.js; in-memory rate limiter 15/мин на AI-классификацию и синхронизацию
-  папок; санитайзинг логов LLM (`mask_secrets`: `sk-…`, `Bearer …`, `token=…`, `api_key=…`).
-  Тестовый набор: 70 passed (35 TDD + 35 слепых зон).
+  папок (предел карты `RATE_LIMIT_MAX_BUCKETS=2000`, IP из `X-Real-IP`/последнего
+  `X-Forwarded-For`); санитайзинг логов LLM (`mask_secrets`: `sk-…`, `Bearer …`, `token=…`,
+  `api_key=…`); плейсхолдер `CHANGE_ME` считается незаданным секретом (fail-closed).
+  Тестовый набор: 73 passed (35 TDD + 38 слепых зон) + `web/tests/security-proxy.test.mjs`
+  (8 тестов, `node --test`).
 ## Ловушки и ограничения
 - Не давать ИИ-агенту Cline трогать файлы `.env`.
 - Все токены от Telegram читать строго через переменные окружения Windows.

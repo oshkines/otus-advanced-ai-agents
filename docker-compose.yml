@@ -60,7 +60,9 @@ services:
       args:
         # Публичный адрес API инлайнится в сборку (не секрет); секреты через
         # build.args не передаются — иначе они остаются в слоях образа.
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://127.0.0.1:8000}
+        # По умолчанию — контейнер api внутри Docker-сети (SSR не должен ходить
+        # на собственный 127.0.0.1 контейнера web); на VPS задайте публичный адрес.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://api:8000}
     image: ai-dev-orchestrator-web:latest
     restart: unless-stopped
     depends_on:
@@ -70,6 +72,9 @@ services:
       NODE_ENV: production
       PORT: "3000"
       ORCHESTRATOR_CONFIG_PATH: /app/config/orchestrator.json
+      # Адрес API для SSR/Route Handlers внутри Docker-сети: по умолчанию имя
+      # сервиса api, а не 127.0.0.1 (loopback контейнера web).
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://api:8000}
       # Ключ доступа к API — тот же, что у api. Сервер Next.js подставляет его в
       # заголовок X-API-Key для Server Components и Route Handlers (/api/**);
       # в браузерный бандл ключ не попадает.
@@ -77,8 +82,8 @@ services:
       # Пароль оператора дашборда: закрывает серверные прокси-ручки Next.js
       # (/api/backend/**, /api/ai/**), которые подставляют API_ACCESS_KEY.
       # Вход — POST /api/auth/login → httpOnly cookie сессии (HMAC-SHA256).
-      # На VPS обязательно заменить дефолт из .env.example (docs/RUNBOOK.md §2);
-      # пустое значение = fail-closed (прокси отвечает 401 на любой запрос).
+      # На VPS обязательно заменить плейсхолдер CHANGE_ME из .env.example
+      # (docs/RUNBOOK.md §2); пусто/CHANGE_ME = fail-closed (прокси отвечает 401).
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
     ports:
       - "127.0.0.1:3000:3000"
