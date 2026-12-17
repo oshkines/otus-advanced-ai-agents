@@ -10,7 +10,9 @@ export function SectionTitle({ children, hint }: SectionTitleProps): ReactElemen
   return (
     <div className="mt-6 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
       <h2 className="text-lg font-semibold leading-6">{children}</h2>
-      {hint === undefined ? null : <p className="text-xs leading-4 text-muted">{hint}</p>}
+      {hint === undefined ? null : (
+        <p className="min-w-0 max-w-full break-words text-xs leading-4 text-muted">{hint}</p>
+      )}
     </div>
   );
 }

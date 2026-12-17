@@ -90,8 +90,8 @@ export function ApiSummaryCards({ dashboard, folders }: ApiSummaryCardsProps): R
             Данные о здоровье БД и лимитах ИИ приходят только с живым API.
           </p>
         ) : (
-          <div className="grid gap-x-6 sm:grid-cols-2 lg:grid-cols-3">
-            <div>
+          <div className="grid min-w-0 gap-x-6 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="min-w-0">
               <Metric
                 label="PostgreSQL"
                 value={dashboard.database.status}
@@ -118,7 +118,7 @@ export function ApiSummaryCards({ dashboard, folders }: ApiSummaryCardsProps): R
               />
               <Metric label="Target" value={dashboard.database.target ?? "—"} mono />
             </div>
-            <div>
+            <div className="min-w-0">
               <Metric
                 label="Классификатор"
                 value={dashboard.ai.classifier_model ?? "—"}
@@ -136,7 +136,7 @@ export function ApiSummaryCards({ dashboard, folders }: ApiSummaryCardsProps): R
                 mono
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <Metric label="Вакансии (всего/активных)" value={`${dashboard.vacancies.total}/${dashboard.vacancies.active}`} mono />
               <Metric
                 label="Полезный спам"
