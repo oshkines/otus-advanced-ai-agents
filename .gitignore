@@ -27,6 +27,11 @@ playwright-report/
 tmp-*
 screenshot-dashboard.png
 *.log
+# Исключение из правила «*.log»: доказательства прогона golden E2E коммитятся
+# в репозиторий вместе с README (docs/e2e-golden.log + docs/e2e-artifacts/).
+!docs/e2e-golden.log
+!docs/e2e-artifacts/
+!docs/e2e-artifacts/**
 
 # IDE
 .vscode/

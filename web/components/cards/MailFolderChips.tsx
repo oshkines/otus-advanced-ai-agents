@@ -37,15 +37,16 @@ export function MailFolderChips({
   return (
     <ul
       className={cn(
-        "grid grid-cols-1 gap-1 overflow-y-auto pr-1 sm:grid-cols-2 xl:grid-cols-3",
+        "grid min-w-0 max-w-full grid-cols-1 gap-1 overflow-y-auto pr-1 sm:grid-cols-2 xl:grid-cols-3",
         className,
       )}
     >
       {folders.items.map((folder) => (
         <li
           key={folder.id}
+          data-testid="mail-folder-chip"
           title={folderTooltip(folder)}
-          className="flex items-baseline justify-between gap-2 rounded-control-sm border border-line/60 bg-canvas/60 px-2 py-1"
+          className="flex min-w-0 items-baseline justify-between gap-2 rounded-control-sm border border-line/60 bg-canvas/60 px-2 py-1"
         >
           <span className="min-w-0 truncate text-[11px] text-ink">{folder.name}</span>
           <span className="shrink-0 font-mono text-[10px] text-muted">

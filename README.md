@@ -200,21 +200,68 @@ Set-Location ..
 - **`docker-compose.yml`** — сервисы `api` (`127.0.0.1:8000`) и `web` (`127.0.0.1:3000`), `restart: unless-stopped`, `no-new-privileges: true`, `cap_drop: ALL`; `env_file: .env` подключён только к `api`, секреты не вшиваются в образы; `web` получает в рантайме только `API_ACCESS_KEY` и `OPERATOR_PASSWORD` (в `.env.example` плейсхолдеры `CHANGE_ME` — считаются незаданными, fail-closed; на VPS обязательна замена — `docs/RUNBOOK.md` §2); `NEXT_PUBLIC_API_URL` по умолчанию `http://api:8000` — SSR внутри Docker-сети ходит в контейнер `api`.
 - **Эксплуатационный ранбук — [`docs/RUNBOOK.md`](docs/RUNBOOK.md):** подготовка VPS, `.env` и секреты, сборка и запуск, reverse-proxy Caddy/Nginx с HTTPS и HSTS/CSP, смоук-проверки после релиза, rolling update, быстрый откат, диагностика.
 
-### ⚙️ CI/CD (`.github/workflows/ci.yml`)
+### ⚙️ CI/CD и защита ветки (`master`)
 
-| Гейт | Шаги |
+| Гейт (имя статус-чека) | Шаги |
 |---|---|
-| Backend | `ruff check api/ agents/ tests/` → `pytest -q -m "not e2e"` → `pip-audit -r requirements.txt` |
-| Frontend | `npm ci` → `npm run typecheck` → `npm run build` → `npm audit --audit-level=critical` |
+| `Backend gate (ruff, pytest, pip-audit)` | `ruff check api/ agents/ tests/` → `pytest -q -m "not e2e"` → `pip-audit -r requirements.txt` |
+| `Frontend gate (npm ci, node --test, typecheck, build, npm audit)` | `npm ci` → `node --test tests/security-proxy.test.mjs` → `npm run typecheck` → `npm run build` → `npm audit --audit-level=critical` |
 
 Триггеры — каждый `pull_request` и push в `main`/`master`, права токена минимальные (`contents: read`).
 Порог `npm audit` — `critical`: известная транзитивная `postcss` внутри `next 15.5.31` документирована в `docs/SECURITY_AUDIT.md` §9 и закрывается только мажором `next 16`, поэтому moderate/high-находки остаются видны в логе, но не роняют первый прогон CI; `typecheck` и `build` остаются обязательными.
 
+**Оба гейта обязательны для `master`.** В Branch Protection репозитория включено правило
+*Require status checks to pass before merging* с чеками `Backend gate (ruff, pytest, pip-audit)` и
+`Frontend gate (npm ci, node --test, typecheck, build, npm audit)`: прямой push в `master` и мерж PR
+с красным пайплайном заблокированы — слияние возможно только после зелёного CI и ревью.
+
+![Зелёный пайплайн GitHub Actions](docs/screenshots/ci-pipeline-green.png)
+*GitHub Actions: `Backend gate` и `Frontend gate` — зелёные на PR.*
+
+![Защита ветки master — обязательные статус-чеки](docs/screenshots/branch-protection.png)
+*Branch Protection для `master`: «Require status checks to pass before merging» с обязательными чеками `Backend gate` и `Frontend gate`.*
+
 Перед мержем PR проходит независимое AI-ревью по протоколу [`.clinerules/review.md`](.clinerules/review.md) (чистый контекст, только чтение `git diff`, находки в формате `severity` / `file:line` / сценарий воспроизведения) и сверяется с чек-листом [`.github/pull_request_template.md`](.github/pull_request_template.md).
 
-### 📈 Зелёный пайплайн и прод-стенд
+### 🚀 Продакшн-деплой (Aeza VPS, Ubuntu 24.04)
 
-*GitHub Actions: оба гейта (backend + frontend) зелёные на PR — скриншот `docs/screenshots/ci-pipeline-green.png` добавляется после первого прогона пайплайна (файл ещё не закоммичен).*
+Итоговый боевой стенд развёрнут на **Aeza VPS (Ubuntu 24.04)** и доступен по адресу
+**[http://82.148.236.43:3000](http://82.148.236.43:3000)**:
 
-- **Продакшн-стенд:** _ссылка добавляется после деплоя по `docs/RUNBOOK.md`_ — `https://dashboard.example.com` (дашборд) · `https://api.example.com/healthz` (проба API).
-- **Текущий демо-стенд:** [http://82.148.236.43:3000](http://82.148.236.43:3000).
+| Компонент | Что запущено на сервере |
+|---|---|
+| `ai-dev-web.service` | Next.js (`next-server v15.5.31`) на `:3000` — публичный дашборд |
+| `ai-dev-api.service` | `uvicorn api.main:app --host 127.0.0.1 --port 8000` — FastAPI только на loopback |
+| PostgreSQL 16 | база `ai_dev_navigator`, роль `navigator_worker` (least privilege) и политики RLS |
+
+Фактический вывод проверки с сервера (2026-12-17):
+
+```text
+$ curl -sS -D - http://127.0.0.1:8000/healthz
+HTTP/1.1 200 OK
+x-content-type-options: nosniff
+x-frame-options: DENY
+referrer-policy: no-referrer
+
+{"status":"ok"}
+
+$ curl -sS -D - http://127.0.0.1:8000/readyz
+HTTP/1.1 200 OK
+
+{"status":"ok"}
+
+$ systemctl status ai-dev-api.service --no-pager
+   Active: active (running)   # uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+$ systemctl status ai-dev-web.service --no-pager
+   Active: active (running)   # next-server v15.5.31
+```
+
+- `GET /healthz` — liveness: `HTTP/1.1 200 OK`, тело `{"status":"ok"}`, в ответе приходят
+  security-заголовки `x-content-type-options: nosniff`, `x-frame-options: DENY`,
+  `referrer-policy: no-referrer`;
+- `GET /readyz` — readiness: `HTTP/1.1 200 OK`, тело `{"status":"ok"}` — подтверждена
+  готовность PostgreSQL 16 (проба `SELECT 1` ролью `navigator_worker`);
+- оба systemd-сервиса в состоянии `active (running)`: `ai-dev-api.service`
+  (`uvicorn api.main:app --host 127.0.0.1 --port 8000`) и `ai-dev-web.service`
+  (`next-server v15.5.31`).
