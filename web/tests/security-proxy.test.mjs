@@ -18,7 +18,9 @@
  * 3. `checkRateLimit` (`web/lib/api/server-proxy.ts`): 15 запросов проходят,
  *    16-й → `429` + `Retry-After`, переполнение `RATE_LIMIT_MAX_BUCKETS`
  *    вытесняет старейшую запись (память ограничена);
- * 4. `clientIp`: левый `X-Forwarded-For` не используется (защита от подделки);
+ * 4. `clientIp`: приоритет последнего валидного `X-Forwarded-For` (его дописывает
+ *    reverse-proxy), затем `X-Real-IP`, иначе `"direct"`; левый `X-Forwarded-For`
+ *    не используется (защита от подделки), валидация — `node:net.isIP`;
  * 5. `proxyToApi`: `401` от FastAPI маппится в `502 api_key_mismatch`.
  */
 
@@ -310,12 +312,14 @@ test("checkRateLimit: переполнение RATE_LIMIT_MAX_BUCKETS вытес
 });
 
 // ---------------------------------------------------------------------------
-// 4. clientIp: защита от подделки X-Forwarded-For.
+// 4. clientIp: приоритет X-Forwarded-For (последний адрес) → X-Real-IP → "direct".
 // ---------------------------------------------------------------------------
-test("clientIp: не доверяет левому X-Forwarded-For, берёт X-Real-IP или последний адрес", () => {
+test("clientIp: последний валидный X-Forwarded-For, затем X-Real-IP, иначе direct", () => {
+  // И Caddy (`header_up`), и Nginx дописывают реальный IP в конец X-Forwarded-For,
+  // поэтому он приоритетнее X-Real-IP (клиент может подставить свой X-Real-IP).
   assert.equal(
     proxy.clientIp(
-      fakeRequest({ headers: { "x-real-ip": "198.51.100.10", "x-forwarded-for": "1.1.1.1" } }),
+      fakeRequest({ headers: { "x-real-ip": "203.0.113.5", "x-forwarded-for": "198.51.100.10" } }),
     ),
     "198.51.100.10",
   );
@@ -329,6 +333,33 @@ test("clientIp: не доверяет левому X-Forwarded-For, берёт X
     proxy.clientIp(fakeRequest({ headers: { "x-forwarded-for": "1.2.3.4, not-an-ip" } })),
     "1.2.3.4",
   );
+
+  // X-Forwarded-For пуст или без валидных адресов — используется X-Real-IP.
+  assert.equal(
+    proxy.clientIp(
+      fakeRequest({ headers: { "x-real-ip": "198.51.100.30", "x-forwarded-for": "not-an-ip" } }),
+    ),
+    "198.51.100.30",
+  );
+  assert.equal(
+    proxy.clientIp(fakeRequest({ headers: { "x-real-ip": "198.51.100.30" } })),
+    "198.51.100.30",
+  );
+
+  // Валидация адреса — встроенный `node:net.isIP` (IPv6 и мусор с портом).
+  assert.equal(
+    proxy.clientIp(fakeRequest({ headers: { "x-forwarded-for": "2a00:1450:4010:c0e::1" } })),
+    "2a00:1450:4010:c0e::1",
+  );
+  assert.equal(
+    proxy.clientIp(fakeRequest({ headers: { "x-forwarded-for": "1.2.3.4:5678" } })),
+    "direct",
+  );
+  assert.equal(
+    proxy.clientIp(fakeRequest({ headers: { "x-forwarded-for": "1.2.3.4, 999.999.999.999" } })),
+    "1.2.3.4",
+  );
+
   assert.equal(proxy.clientIp(fakeRequest()), "direct");
   assert.equal(
     proxy.clientIp(fakeRequest({ headers: { "x-real-ip": "not-an-ip" } })),

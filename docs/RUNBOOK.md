@@ -111,7 +111,12 @@ dashboard.example.com {
         Referrer-Policy "no-referrer"
         -Server
     }
-    reverse_proxy 127.0.0.1:3000
+    reverse_proxy 127.0.0.1:3000 {
+        # X-Real-IP выставляет сам Caddy: клиентский заголовок перезаписывается.
+        # Rate limiter Next.js берёт последний валидный X-Forwarded-For (его Caddy
+        # тоже дописывает), а при пустом X-Forwarded-For — X-Real-IP.
+        header_up X-Real-IP {remote_host}
+    }
 }
 
 api.example.com {
@@ -123,7 +128,9 @@ api.example.com {
     request_body {
         max_size 1MB
     }
-    reverse_proxy 127.0.0.1:8000
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Real-IP {remote_host}
+    }
 }
 ```
 
@@ -149,7 +156,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         # Перезаписываем IP-заголовки адресом клиента, а не дописываем к данным клиента:
-        # rate limiter Next.js берёт X-Real-IP (или последний валидный X-Forwarded-For).
+        # rate limiter Next.js берёт последний валидный X-Forwarded-For, а при его
+        # отсутствии — X-Real-IP (левый, клиентский элемент цепочки не используется).
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
     }

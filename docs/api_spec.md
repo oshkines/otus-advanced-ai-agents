@@ -53,7 +53,7 @@ API_CORS_ORIGINS=https://dashboard.example.com
 | `LLM_BASE_URL` | Переопределение base URL провайдера | нет |
 | `LLM_MODEL` / `LLM_FALLBACK_MODEL` | Дефолтные модели, если строки в `ai_instructions` нет | нет |
 | `ENV_MODE` | `development` (по умолчанию) или `production`: в production отключены `/docs`, `/redoc`, `/openapi.json` | нет |
-| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; плейсхолдер `CHANGE_ME` считается незаданным; пусто — открытый режим в development, в `ENV_MODE=production` без валидного ключа `/api/v1/*` → `401` (fail-closed) | нет |
+| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; плейсхолдер `CHANGE_ME` считается незаданным. `401 unauthorized` на `/api/v1/*` возвращается, если ключ задан (заголовок `X-API-Key` отсутствует/не совпал) **или** в `ENV_MODE=production` без валидного ключа (пусто/`CHANGE_ME` — fail-closed); в development без ключа — открытый режим | нет |
 | `OPERATOR_PASSWORD` | Пароль оператора дашборда (только `web`): закрывает серверные прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) сессией `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256); в `.env.example` плейсхолдер `CHANGE_ME` (считается незаданным) — на VPS обязательна замена; пусто/`CHANGE_ME` — fail-closed (`401`) | да на VPS |
 
 Секреты в логи не попадают: DSN печатается в маскированном виде (`mask_dsn`), ключи — никогда.
@@ -65,6 +65,8 @@ API_CORS_ORIGINS=https://dashboard.example.com
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
 Если задана `API_ACCESS_KEY`, запросы к `/api/v1/*` без совпадающего заголовка `X-API-Key`
 получают `401 {"detail": {"code": "unauthorized", ...}}` (`OPTIONS`-preflight пропускается).
+Тот же `401` действует в `ENV_MODE=production` без валидного ключа (пусто или плейсхолдер
+`CHANGE_ME`) — fail-closed; в development без ключа `/api/v1/*` открыт.
 
 ## 2. Общие соглашения
 
@@ -730,7 +732,7 @@ POST /api/v1/ai/classify-preview
 |---|---|---|---|
 | GET | `/healthz` | 200 | — (вне `/api/v1`, без API-ключа; БД не трогает) |
 | GET | `/readyz` | 200 | 503 (`db_unavailable`, если `SELECT 1` не прошёл) |
-| GET | `/api/v1/health` | 200 | 401 (если задан `API_ACCESS_KEY`) |
+| GET | `/api/v1/health` | 200 | 401 (если задан `API_ACCESS_KEY` или `ENV_MODE=production` без валидного ключа — fail-closed) |
 | GET | `/api/v1/dashboard/summary` | 200 | 503 |
 | GET | `/api/v1/mail/folders` | 200 | 503 |
 | PATCH | `/api/v1/mail/folders/{id}` | 200 | 404, 422, 503 |
@@ -745,7 +747,8 @@ POST /api/v1/ai/classify-preview
 | POST | `/api/v1/ai/classify-preview` | 200 | 422, 502, 503 |
 
 Ко всем ручкам `/api/v1/*` добавляются: `401 unauthorized`, если задана `API_ACCESS_KEY`
-и заголовок `X-API-Key` отсутствует/не совпал (§2.2), и `500 internal_error` в едином
+и заголовок `X-API-Key` отсутствует/не совпал (§2.2) либо если в `ENV_MODE=production`
+валидный ключ не задан (пусто/`CHANGE_ME` — fail-closed); и `500 internal_error` в едином
 конверте при непредвиденной ошибке (детали — только в логе `api`).
 
 ## 5. AI-фича: `POST /api/v1/ai/classify-preview`
@@ -944,7 +947,9 @@ export function getApiBaseUrl(): string {
 
 export function getApiAccessKey(): string {
   // В браузерном бандле Next.js подставляет сюда пустую строку: ключ не утекает в UI.
-  return (process.env.API_ACCESS_KEY ?? "").trim();
+  // Плейсхолдер CHANGE_ME из .env.example ключом не считается и не отправляется.
+  const raw = (process.env.API_ACCESS_KEY ?? "").trim();
+  return raw.toUpperCase() === "CHANGE_ME" ? "" : raw;
 }
 
 export async function getDashboardSummary(signal?: AbortSignal) {
@@ -985,9 +990,12 @@ export async function getDashboardSummary(signal?: AbortSignal) {
   `/api/ai/classify-preview` и `/api/backend/api/v1/mail/sync-folders` → при
   превышении `429 {"detail":{"code":"rate_limited",...}}` + заголовок `Retry-After`;
   отдельный лимит 10/мин на `POST /api/auth/login` (перебор пароля). IP берётся из
-  `X-Real-IP` (перезаписывается reverse-proxy) либо из последнего валидного элемента
-  `X-Forwarded-For` — левый (клиентский) элемент не используется. Размер карты лимитов
-  ограничен `RATE_LIMIT_MAX_BUCKETS = 2000` с O(1)-вытеснением старейшей записи.
+  последнего валидного элемента `X-Forwarded-For` (его дописывает reverse-proxy — Caddy
+  `header_up X-Real-IP {remote_host}` / Nginx `proxy_set_header`, см. `docs/RUNBOOK.md` §4),
+  а если `X-Forwarded-For` пуст или без валидных адресов — из `X-Real-IP`, иначе `"direct"`;
+  левый (клиентский) элемент `X-Forwarded-For` не используется. Адрес валидируется
+  встроенным `node:net.isIP`. Размер карты лимитов ограничен
+  `RATE_LIMIT_MAX_BUCKETS = 2000` с O(1)-вытеснением старейшей записи.
 * Unit-тесты слоя безопасности Next.js — `web/tests/security-proxy.test.mjs`
   (`node --test`, встроенный раннер, без новых npm-пакетов): сессия оператора, path
   traversal, rate limiter (15/мин → `429`, предел размера карты), `clientIp`, `401 → 502`.

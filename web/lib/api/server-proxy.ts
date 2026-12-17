@@ -16,6 +16,8 @@
  * `/api/v1/mail/sync-folders` — подпроцесс IMAP до 180 с).
  */
 
+import { isIP } from "node:net";
+
 import { NextResponse, type NextRequest } from "next/server";
 
 import {
@@ -92,33 +94,23 @@ export function checkRateLimit(
   return { allowed: true, retryAfterSec: 0 };
 }
 
-const IPV4_PATTERN: RegExp = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-const IPV6_PATTERN: RegExp = /^[0-9A-Fa-f:]+$/;
-
-/** Валидный IPv4/IPv6-адрес (без портов, зон и мусора). */
+/** Валидный IPv4/IPv6-адрес (без портов, зон и мусора): встроенная проверка Node.js. */
 function isValidIp(value: string): boolean {
-  if (value.length === 0 || value.length > 45) {
-    return false;
-  }
-  if (IPV4_PATTERN.test(value)) {
-    return value.split(".").every((octet) => Number(octet) <= 255);
-  }
-  return value.includes(":") && IPV6_PATTERN.test(value) && value.split("::").length <= 2;
+  return isIP(value) !== 0;
 }
 
 /**
  * IP клиента для лимитера.
  *
- * Левый элемент `X-Forwarded-For` подконтролен клиенту (через него можно
- * подделать IP и обойти лимит), поэтому он не используется: сначала берётся
- * `X-Real-IP` (его перезаписывает reverse-proxy), затем последний валидный
- * адрес из `X-Forwarded-For` (его дописывает сам прокси), иначе `"direct"`.
+ * Приоритет — последний валидный элемент `X-Forwarded-For`: его гарантированно
+ * дописывает reverse-proxy (Caddy и Nginx, см. `docs/RUNBOOK.md` §4), поэтому
+ * подделать его клиент не может, тогда как левый (клиентский) элемент цепочки
+ * подконтролен клиенту и не используется. Если `X-Forwarded-For` пуст или не
+ * содержит валидного адреса — берётся `X-Real-IP` (его выставляет
+ * reverse-proxy через `header_up X-Real-IP {remote_host}` / `proxy_set_header`),
+ * иначе `"direct"`.
  */
 export function clientIp(request: NextRequest): string {
-  const realIp = (request.headers.get("x-real-ip") ?? "").trim();
-  if (isValidIp(realIp)) {
-    return realIp;
-  }
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded !== null) {
     const chain = forwarded.split(",");
@@ -128,6 +120,10 @@ export function clientIp(request: NextRequest): string {
         return candidate;
       }
     }
+  }
+  const realIp = (request.headers.get("x-real-ip") ?? "").trim();
+  if (isValidIp(realIp)) {
+    return realIp;
   }
   return "direct";
 }

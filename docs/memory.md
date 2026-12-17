@@ -14,8 +14,8 @@
 - Production-контур (`feat/production-ready`): сессия оператора дашборда (`OPERATOR_PASSWORD`,
   `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session`, HMAC-SHA256) закрывает
   серверный прокси Next.js; in-memory rate limiter 15/мин на AI-классификацию и синхронизацию
-  папок (предел карты `RATE_LIMIT_MAX_BUCKETS=2000`, IP из `X-Real-IP`/последнего
-  `X-Forwarded-For`); санитайзинг логов LLM (`mask_secrets`: `sk-…`, `Bearer …`, `token=…`,
+  папок (предел карты `RATE_LIMIT_MAX_BUCKETS=2000`, IP — последний валидный
+  `X-Forwarded-For`, иначе `X-Real-IP`, проверка `node:net.isIP`); санитайзинг логов LLM (`mask_secrets`: `sk-…`, `Bearer …`, `token=…`,
   `api_key=…`); плейсхолдер `CHANGE_ME` считается незаданным секретом (fail-closed).
   Тестовый набор: 73 passed (35 TDD + 38 слепых зон) + `web/tests/security-proxy.test.mjs`
   (8 тестов, `node --test`).

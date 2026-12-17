@@ -216,7 +216,7 @@ def operator_login(page: Page, base_url: str) -> None:
     `401 unauthorized`, поэтому golden-сценарии авторизуются до открытия страниц.
     Пароль берётся из `E2E_OPERATOR_PASSWORD` (дефолт — `test-e2e-password`).
     """
-    password = os.getenv("E2E_OPERATOR_PASSWORD", "test-e2e-password").strip()
+    password = os.getenv(OPERATOR_PASSWORD_ENV, "test-e2e-password").strip()
     response = page.request.post(f"{base_url}{LOGIN_PATH}", data={"password": password})
     if response.status == 401:
         pytest.fail(
