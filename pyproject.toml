@@ -1,0 +1,27 @@
+# Конфигурация инструментов статического анализа Python-части проекта.
+# Запуск (Windows 11, из корня проекта):
+#   .\.venv\Scripts\python.exe -m ruff check api/ agents/ tests/
+#   .\.venv\Scripts\python.exe -m ruff check --select S api/ agents/
+#
+# Установка линтера и аудитора зависимостей:
+#   uv pip install --python .venv\Scripts\python.exe ruff pip-audit
+
+[tool.ruff]
+# Python 3.12 (requirements.txt) и длина строки 120 — фактический максимум кодовой базы.
+target-version = "py312"
+line-length = 120
+
+# Каталоги вне Python-ядра: фронтенд, сборки C++, вендоренные GSD-скрипты, планирование.
+extend-exclude = [".venv", "build", "core", "gsd-core", "scripts", "src", "web", ".planning"]
+
+[tool.ruff.lint]
+# E/F — стиль и ошибки (pycodestyle/pyflakes);
+# I   — порядок импортов (isort);
+# S   — flake8-bandit (правила безопасности, SAST-чек-лист);
+# BLE — blind-except (перехват широкого `except Exception`).
+select = ["E", "F", "I", "S", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# tests/: `assert` — штатный механизм проверок; S105/S106 — заведомо фиктивные
+# пароли и токены в фикстурах (реальные секреты в репозиторий не попадают).
+"tests/**" = ["S101", "S105", "S106"]

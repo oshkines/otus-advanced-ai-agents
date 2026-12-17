@@ -7,6 +7,11 @@
  *   Server Component рендерит fallback и статус `API offline / fallback`;
  * - одна точка правды для базового адреса (`NEXT_PUBLIC_API_URL`).
  *
+ * Ключ доступа к API (`API_ACCESS_KEY`) — только серверная переменная: префикса
+ * `NEXT_PUBLIC_` у неё нет, поэтому Next.js не инлайнит ключ в браузерный бандл.
+ * Запросы из браузера идут через Route Handlers (`web/app/api/**`), которые
+ * подставляют `X-API-Key` на сервере.
+ *
  * Контракт ошибок сервера: `docs/api_spec.md` §2.2 — `{"detail": {"code", "message"}}`.
  * 422 приходит в «родном» формате FastAPI (`detail: [{loc, msg, type}]`) —
  * его так же разбираем, чтобы показать внятный текст.
@@ -42,8 +47,24 @@ export const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
 /** Префикс всех ручек (`api/main.py` → `APIRouter(prefix="/api/v1")`). */
 export const API_PREFIX = "/api/v1";
 
+/** Заголовок опциональной авторизации (`API_ACCESS_KEY` на бэкенде). */
+export const API_KEY_HEADER = "X-API-Key";
+
+/** Префикс серверных Route Handlers Next.js (`web/app/api/**`). */
+export const ROUTE_API_PREFIX = "/api";
+
+/** Прокси браузерных вызовов к FastAPI: ключ подставляет сервер Next.js. */
+export const BACKEND_PROXY_PREFIX = "/api/backend";
+
 /** Текст статуса, который видят страницы при недоступном FastAPI. */
 export const API_OFFLINE_LABEL = "API offline / fallback";
+
+/**
+ * Событие `window` «прокси ответил 401»: слушает `OperatorLoginModal` из
+ * `web/components/auth/OperatorLoginModal.tsx` и показывает экран входа
+ * оператора (`POST /api/auth/login`). Route Handlers `/api/**` требуют сессию.
+ */
+export const OPERATOR_UNAUTHORIZED_EVENT = "nav:operator-unauthorized";
 
 /** Бюджет ожидания для Server Components: страница не должна ждать дольше. */
 export const DEFAULT_TIMEOUT_MS = 4000;
@@ -82,6 +103,8 @@ export interface ApiRequestOptions {
   readonly body?: unknown;
   readonly timeoutMs?: number;
   readonly headers?: Readonly<Record<string, string>>;
+  /** `true` — путь уже указывает на Route Handler Next.js (тот же origin). */
+  readonly sameOrigin?: boolean;
 }
 
 /**
@@ -92,6 +115,24 @@ export function getApiBaseUrl(): string {
   const raw = (process.env.NEXT_PUBLIC_API_URL ?? "").trim();
   const base = raw.length > 0 ? raw : DEFAULT_API_BASE_URL;
   return base.replace(/\/+$/, "");
+}
+
+/**
+ * Ключ доступа к API из окружения сервера Next.js (`API_ACCESS_KEY`).
+ *
+ * Переменная без префикса `NEXT_PUBLIC_`: Next.js не инлайнит её в браузерный
+ * бандл (в браузере значение всегда пустое), поэтому ключ не утекает в DevTools.
+ * Пустая строка — открытый режим локальной разработки (бэкенд без `API_ACCESS_KEY`).
+ * Плейсхолдер `CHANGE_ME` из `.env.example` ключом не считается и не отправляется.
+ */
+export function getApiAccessKey(): string {
+  const raw = (process.env.API_ACCESS_KEY ?? "").trim();
+  return raw.toUpperCase() === "CHANGE_ME" ? "" : raw;
+}
+
+/** `true`, когда код исполняется в браузере (а не в Server Component/Route Handler). */
+function isBrowserRuntime(): boolean {
+  return typeof window !== "undefined";
 }
 
 /** Полный URL ручки: `apiEndpoint("/api/v1/health")`. */
@@ -161,6 +202,17 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
   }, timeoutMs);
   const startedAt = Date.now();
 
+  // Браузер не знает API_ACCESS_KEY: он ходит через серверные Route Handlers
+  // Next.js, которые подставляют заголовок X-API-Key. Server Components и
+  // Route Handlers обращаются к FastAPI напрямую, с ключом из окружения.
+  const viaRoute = options.sameOrigin === true || isBrowserRuntime();
+  const accessKey = viaRoute ? "" : getApiAccessKey();
+  const url =
+    options.sameOrigin === true
+      ? path
+      : viaRoute
+        ? `${BACKEND_PROXY_PREFIX}${path}`
+        : apiEndpoint(path);
   const init: RequestInit = {
     method: options.method ?? "GET",
     cache: "no-store",
@@ -168,6 +220,7 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
     headers: {
       Accept: "application/json",
       ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(accessKey.length === 0 ? {} : { [API_KEY_HEADER]: accessKey }),
       ...options.headers,
     },
   };
@@ -176,7 +229,7 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
   }
 
   try {
-    const response = await fetch(apiEndpoint(path), init);
+    const response = await fetch(url, init);
     const latencyMs = Date.now() - startedAt;
     const text = await response.text();
 
@@ -199,6 +252,10 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
     }
 
     if (!response.ok) {
+      if (response.status === 401 && typeof window !== "undefined") {
+        // Сессия оператора истекла или отсутствует: показать модалку входа.
+        window.dispatchEvent(new CustomEvent(OPERATOR_UNAUTHORIZED_EVENT));
+      }
       const envelope = readErrorEnvelope(payload, response.status);
       return {
         ok: false,
@@ -486,6 +543,23 @@ export function classifyPreview(
     method: "POST",
     body: payload,
     timeoutMs,
+  });
+}
+
+/**
+ * То же самое для браузерной формы `/email`: запрос идёт в Route Handler
+ * `web/app/api/ai/classify-preview/route.ts`, который на сервере добавляет
+ * `X-API-Key` из `API_ACCESS_KEY` — ключ не попадает в клиентский бандл.
+ */
+export function classifyPreviewViaRoute(
+  payload: ClassifyPreviewPayload,
+  timeoutMs = AI_TIMEOUT_MS,
+): Promise<ApiResult<ClassifyPreviewResponse>> {
+  return request<ClassifyPreviewResponse>(`${ROUTE_API_PREFIX}/ai/classify-preview`, {
+    method: "POST",
+    body: payload,
+    timeoutMs,
+    sameOrigin: true,
   });
 }
 

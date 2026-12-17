@@ -82,7 +82,7 @@ def moscow_now() -> datetime:
         from zoneinfo import ZoneInfo
 
         return datetime.now(tz=ZoneInfo("Europe/Moscow"))
-    except Exception:  # ZoneInfoNotFoundError (нет tzdata) и прочие сбои tzdb
+    except Exception:  # noqa: BLE001 - ZoneInfoNotFoundError (нет tzdata) и прочие сбои tzdb
         return datetime.now(tz=MSK_FALLBACK)
 
 
@@ -290,6 +290,20 @@ def load_channel(name: str, config_path: Path = DEFAULT_CONFIG) -> ChannelConfig
     )
 
 
+def _require_http_url(url: str) -> str:
+    """Пропускает только ``http``/``https``-адреса (защита от ``file:`` и custom-схем).
+
+    Адрес приходит из ``config/orchestrator.json``; без проверки схемы ``urllib``
+    открыл бы локальный файл вместо сетевого запроса.
+
+    :raises ConfigError: схема не ``http``/``https`` или адрес без хоста.
+    """
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        raise ConfigError(f"unsupported url scheme for notification request: {mask_url(url)}")
+    return url
+
+
 def post_json(
     url: str,
     payload: Mapping[str, Any],
@@ -306,6 +320,7 @@ def post_json(
         MAX Bot API). Значения заголовков - секреты, они никогда не логируются
         и не попадают в ``stdout``.
     """
+    url = _require_http_url(url)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request_headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -320,9 +335,9 @@ def post_json(
         response = requests_module.post(url, data=body, headers=request_headers, timeout=timeout_sec)
         return int(response.status_code), str(response.text)[:500]
 
-    request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
+    request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")  # noqa: S310 - схема проверена _require_http_url
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
+        with urllib.request.urlopen(request, timeout=timeout_sec) as response:  # noqa: S310 - схема проверена _require_http_url
             return int(response.status), response.read(500).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:  # 4xx/5xx тоже нужно вернуть как статус
         return int(exc.code), exc.read(500).decode("utf-8", "replace")
@@ -344,6 +359,7 @@ def get_json(
     :param headers: дополнительные заголовки (например, ``Authorization`` для
         MAX Bot API).
     """
+    url = _require_http_url(url)
     request_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if headers:
         request_headers.update({str(name): str(value) for name, value in headers.items()})
@@ -353,9 +369,9 @@ def get_json(
         response = requests_module.get(url, headers=request_headers, timeout=timeout_sec)
         return int(response.status_code), str(response.text)[:MAX_RESPONSE_BYTES]
 
-    request = urllib.request.Request(url, headers=request_headers, method="GET")
+    request = urllib.request.Request(url, headers=request_headers, method="GET")  # noqa: S310 - схема проверена _require_http_url
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
+        with urllib.request.urlopen(request, timeout=timeout_sec) as response:  # noqa: S310 - схема проверена _require_http_url
             return int(response.status), response.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:  # 4xx/5xx тоже нужно вернуть как статус
         return int(exc.code), exc.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")

@@ -5,7 +5,7 @@ import { useState, type FormEvent, type ReactElement } from "react";
 import { Pressable } from "@/components/ui/Pressable";
 import {
   AI_TIMEOUT_MS,
-  classifyPreview,
+  classifyPreviewViaRoute,
   describeApiFailure,
   getApiBaseUrl,
   type ApiFailure,
@@ -40,10 +40,12 @@ type FormStatus = "idle" | "pending" | "success" | "error";
 /**
  * Интерактивный блок «Тест AI-классификации» (вкладка `/email`).
  *
- * Отправляет текст письма в `POST /api/v1/ai/classify-preview` и показывает
- * структурированный ответ LLM: `category`, `summary`, `spam_tag`, `spam_url`
- * (+ `priority`, `work_format` и телеметрию вызова). Ошибки сети/LLM
- * показываются текстом — форма не роняет страницу.
+ * Отправляет текст письма в `POST /api/ai/classify-preview` — Route Handler
+ * Next.js, который на сервере проксирует вызов в `POST /api/v1/ai/classify-preview`
+ * и подставляет `X-API-Key` из `API_ACCESS_KEY` (в браузерный бандл ключ не
+ * попадает). Показывает структурированный ответ LLM: `category`, `summary`,
+ * `spam_tag`, `spam_url` (+ `priority`, `work_format` и телеметрию вызова).
+ * Ошибки сети/LLM показываются текстом — форма не роняет страницу.
  */
 export function ClassifyPreviewForm(): ReactElement {
   const [subject, setSubject] = useState(SAMPLE_SUBJECT);
@@ -68,7 +70,7 @@ export function ClassifyPreviewForm(): ReactElement {
     setFailure(null);
     setStatus("pending");
 
-    const response = await classifyPreview({
+    const response = await classifyPreviewViaRoute({
       kind: "email",
       text: body,
       subject: subject.trim(),
@@ -97,7 +99,7 @@ export function ClassifyPreviewForm(): ReactElement {
       className="mt-2 rounded-bento border border-border bg-canvas/60 p-3"
     >
       <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted">
-        POST /api/v1/ai/classify-preview
+        POST /api/ai/classify-preview → /api/v1/ai/classify-preview
       </p>
 
       <div className="mt-2 grid gap-2 sm:grid-cols-2">

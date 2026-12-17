@@ -2,11 +2,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 
 # Секреты и локальные артефакты
 .env
 .env.*
 !.env.example
+# Копии секретов с суффиксом в имени («.env копия», «копия.env.bak» и т.п.)
+*копия.env*
 data/
 *.db
 *.sqlite3

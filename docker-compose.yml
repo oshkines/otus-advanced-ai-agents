@@ -1,0 +1,110 @@
+# Production-развёртывание AI Dev Orchestrator на VPS (пошагово — docs/RUNBOOK.md).
+#
+# Безопасность:
+#   * порты опубликованы только на loopback 127.0.0.1 — наружу смотрит reverse-proxy
+#     (Caddy/Nginx с HTTPS), контейнеры не доступны из интернета напрямую;
+#   * no-new-privileges + сброс Linux capabilities — процесс не может повысить права;
+#   * секреты API (DATABASE_URL, ENV_DEEPSEEK_API_KEY, API_ACCESS_KEY, OPERATOR_PASSWORD)
+#     читаются из .env через env_file/подстановку и НЕ вшиваются в образ;
+#   * web не получает .env: дашборду не нужны ни DSN PostgreSQL, ни ключ LLM;
+#     API_ACCESS_KEY и OPERATOR_PASSWORD приходят в web через environment (рантайм)
+#     и читаются только серверными Route Handlers Next.js — в браузерный бандл они
+#     не инлайнятся (префикса NEXT_PUBLIC_ нет; build-аргументом НЕ передаются).
+#     OPERATOR_PASSWORD закрывает прокси-ручки /api/backend/** и /api/ai/** сессией
+#     оператора (вход — POST /api/auth/login, httpOnly cookie nav_operator_session).
+#
+# Запуск: docker compose up -d --build
+# Проверка: docker compose ps && curl -fsS http://127.0.0.1:8000/healthz
+
+name: ai-dev-orchestrator
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: ai-dev-orchestrator-api:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Профиль эксплуатации: /docs, /redoc, /openapi.json отключены (ENV_MODE из .env
+      # перекрывается осознанно — стенд считается production).
+      ENV_MODE: production
+    ports:
+      - "127.0.0.1:8000:8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+      args:
+        # Публичный адрес API инлайнится в сборку (не секрет); секреты через
+        # build.args не передаются — иначе они остаются в слоях образа.
+        # По умолчанию — контейнер api внутри Docker-сети (SSR не должен ходить
+        # на собственный 127.0.0.1 контейнера web); на VPS задайте публичный адрес.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://api:8000}
+    image: ai-dev-orchestrator-web:latest
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      ORCHESTRATOR_CONFIG_PATH: /app/config/orchestrator.json
+      # Адрес API для SSR/Route Handlers внутри Docker-сети: по умолчанию имя
+      # сервиса api, а не 127.0.0.1 (loopback контейнера web).
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://api:8000}
+      # Ключ доступа к API — тот же, что у api. Сервер Next.js подставляет его в
+      # заголовок X-API-Key для Server Components и Route Handlers (/api/**);
+      # в браузерный бандл ключ не попадает.
+      API_ACCESS_KEY: ${API_ACCESS_KEY:-}
+      # Пароль оператора дашборда: закрывает серверные прокси-ручки Next.js
+      # (/api/backend/**, /api/ai/**), которые подставляют API_ACCESS_KEY.
+      # Вход — POST /api/auth/login → httpOnly cookie сессии (HMAC-SHA256).
+      # На VPS обязательно заменить плейсхолдер CHANGE_ME из .env.example
+      # (docs/RUNBOOK.md §2); пусто/CHANGE_ME = fail-closed (прокси отвечает 401).
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:3000/
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

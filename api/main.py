@@ -15,9 +15,18 @@
   :class:`DatabaseUnavailable` → HTTP 503 ``db_unavailable``.
 * **AI-каскад** — :func:`classify_with_cascade`: строгий Pydantic Structured Output,
   таймаут 15 с на запрос, 3 попытки на модель, резервная модель после основных.
-  Бюджет токенов берётся из ``ai_instructions`` (кап 1024).
+  Активный системный промпт, модель и бюджет токенов берутся из ``ai_instructions``
+  (кап 1024); без строки в БД действует :data:`DEFAULT_CLASSIFIER_PROMPT`.
 * **Маршруты** — :func:`create_app`: CORS для ``http://localhost:3000`` и IP стенда,
   единый конверт ошибок ``{"detail": {"code", "message"}}``.
+* **Эксплуатация (Production-контур)** — пробы ``GET /healthz`` (живость процесса,
+  БД не трогает) и ``GET /readyz`` (``SELECT 1`` к PostgreSQL, иначе 503); middleware
+  security-заголовков (``X-Content-Type-Options``, ``X-Frame-Options``, ``Referrer-Policy``);
+  при ``ENV_MODE=production`` публичные ``/docs``, ``/redoc``, ``/openapi.json`` отключены;
+  при заданной ``API_ACCESS_KEY`` все запросы к ``/api/v1/*`` требуют заголовок
+  ``X-API-Key`` (иначе 401 ``unauthorized``), без неё — открытый режим для разработки;
+  в ``ENV_MODE=production`` без валидного ключа (пусто или плейсхолдер ``CHANGE_ME``)
+  действует fail-closed: ``/api/v1/*`` отвечает 401.
 
 Особенности хранения (у роли API нет прав DDL, см. ``docs/api_spec.md`` §2.4):
 
@@ -39,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import json
 import locale
 import os
@@ -48,7 +58,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Mapping, Protocol, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
@@ -60,6 +70,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
@@ -71,6 +82,20 @@ ENV_PATH: Path = PROJECT_ROOT / ".env"
 API_PREFIX: str = "/api/v1"
 API_VERSION: str = "1.0.0"
 APP_PORT: int = 8000
+
+# --- Production-контур: пробы, заголовки безопасности, доступ по API-ключу -----
+# Заголовок с общим ключом доступа (опционален: без API_ACCESS_KEY режим открыт).
+API_KEY_HEADER: str = "X-API-Key"
+# Публичные пробы (вне /api/v1): доступны всегда, без API-ключа.
+PUBLIC_HEALTH_PATHS: tuple[str, ...] = ("/healthz", "/readyz")
+# Значения ENV_MODE, включающие production-профиль (docs выключаются).
+PRODUCTION_ENV_MODES: frozenset[str] = frozenset({"production", "prod"})
+# Базовые security-заголовки (HSTS/CSP — на reverse-proxy Caddy/Nginx).
+SECURITY_HEADERS: Mapping[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 
 # Порты фронтенда: локальная разработка + рабочий стенд из README.
 DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
@@ -172,6 +197,36 @@ def mask_dsn(dsn: str) -> str:
     return f"{parts.hostname}{port}/{database}" if database else f"{parts.hostname}{port}"
 
 
+# Секреты в тексте исключений LLM-провайдера: ключи, Bearer-токены, query-параметры.
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[A-Za-z0-9_-]+"),
+    re.compile(r"(?i)Bearer\s+[^\s\"']+"),
+    re.compile(r"(?i)(?:token|api_key)=[^\s&\"']+"),
+)
+
+
+# Плейсхолдеры из ``.env.example``: не являются секретом и считаются незаданным значением.
+_SECRET_PLACEHOLDERS: frozenset[str] = frozenset({"CHANGE_ME"})
+
+
+def clean_secret(value: str) -> str:
+    """Нормализует секрет из окружения: пусто/пробелы и ``CHANGE_ME`` → незадано."""
+    cleaned = value.strip()
+    return "" if cleaned.upper() in _SECRET_PLACEHOLDERS else cleaned
+
+
+def mask_secrets(text: str) -> str:
+    """Маскирует секреты в тексте лога: ``sk-…``, ``Bearer …``, ``token=…``, ``api_key=…``.
+
+    Нужна для логов ошибок LLM-провайдера: сырой текст исключения остаётся в ``stdout``
+    сервера (клиенту уходит только ``502 llm_unavailable``), но ключи туда попадать не должны.
+    """
+    masked = text
+    for pattern in _SECRET_PATTERNS:
+        masked = pattern.sub("***", masked)
+    return masked
+
+
 def load_env_file(path: Path, *, override: bool = False) -> int:
     """Загружает ``.env`` через ``python-dotenv`` (fallback — ручной разбор).
 
@@ -260,6 +315,18 @@ class ApiSettings:
     database_url: str = field(default="", repr=False)
     cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
     version: str = API_VERSION
+    env_mode: str = "development"
+    api_access_key: str = field(default="", repr=False)
+
+    @property
+    def is_production(self) -> bool:
+        """``True`` при ``ENV_MODE=production``: публичные ``/docs`` отключаются."""
+        return self.env_mode.strip().lower() in PRODUCTION_ENV_MODES
+
+    @property
+    def api_key_required(self) -> bool:
+        """``True``, если задан ``API_ACCESS_KEY`` или включён production (fail-closed)."""
+        return bool(self.api_access_key) or self.is_production
 
     @property
     def ready(self) -> bool:
@@ -296,7 +363,7 @@ class ApiSettings:
         values: dict[str, Any] = {
             "provider": provider,
             "base_url": str(os.environ.get("LLM_BASE_URL", "") or base_default).rstrip("/"),
-            "api_key": key.strip(),
+            "api_key": clean_secret(str(key)),
             "model": str(os.environ.get("LLM_MODEL", "") or model_default),
             "fallback_model": str(
                 os.environ.get("LLM_FALLBACK_MODEL", "") or fallback_default
@@ -319,8 +386,12 @@ class ApiSettings:
             "database_url": str(os.environ.get("DATABASE_URL", "")).strip(),
             "cors_origins": _cors_origins(),
             "version": API_VERSION,
+            "env_mode": str(os.environ.get("ENV_MODE", "")).strip().lower() or "development",
+            "api_access_key": clean_secret(str(os.environ.get("API_ACCESS_KEY", ""))),
         }
         values.update({key_: value for key_, value in overrides.items() if value is not None})
+        for secret_field in ("api_key", "api_access_key"):
+            values[secret_field] = clean_secret(str(values.get(secret_field, "")))
         return cls(**values)
 
 
@@ -345,6 +416,12 @@ class AiProviderHealth(BaseModel):
     ready: bool
     model: str
     fallback_model: str
+
+
+class ProbeResponse(BaseModel):
+    """Ответ Kubernetes/Compose-проб ``GET /healthz`` и ``GET /readyz``."""
+
+    status: Literal["ok"]
 
 
 class HealthResponse(BaseModel):
@@ -465,6 +542,20 @@ def _validate_http_url(value: str | None) -> str | None:
     return text[:MAX_SPAM_URL_CHARS]
 
 
+def _require_non_blank(value: str, field_name: str) -> str:
+    """Отклоняет строку из одних пробелов: ``min_length=1`` её пропускает.
+
+    Без этой проверки «пустая» тема/направление сохранялись в БД как ``'   '``
+    и ломали сортировку/поиск. Пробелы по краям срезаются.
+
+    :raises ValueError: строка пуста после ``strip()`` → FastAPI вернёт 422.
+    """
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} не может быть пустым или состоять из одних пробелов")
+    return text
+
+
 def _require_any_field(payload: BaseModel, names: Sequence[str]) -> None:
     """PATCH-модель без единого поля бессмысленна — отдаём 422."""
     if not any(getattr(payload, name) is not None for name in names):
@@ -473,7 +564,11 @@ def _require_any_field(payload: BaseModel, names: Sequence[str]) -> None:
 
 def _hash_external_id(*parts: str) -> str:
     """Детерминированный ``external_id`` для записей, созданных из API."""
-    digest = hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()
+    # sha1 здесь — идентификатор дедупликации, а не криптография: usedforsecurity=False
+    # фиксирует это намерение явно (правило S324).
+    digest = hashlib.sha1(
+        "\x1f".join(parts).encode("utf-8"), usedforsecurity=False
+    ).hexdigest()
     return f"api-{digest[:24]}"
 
 
@@ -642,6 +737,12 @@ class VacancyCreate(BaseModel):
         """Только http(s)-ссылки."""
         return _validate_http_url(value)
 
+    @field_validator("source", "title")
+    @classmethod
+    def _check_required_text(cls, value: str, info: ValidationInfo) -> str:
+        """``source``/``title`` не могут быть пустыми или из одних пробелов."""
+        return _require_non_blank(value, str(info.field_name))
+
     @model_validator(mode="after")
     def _check_salary(self) -> "VacancyCreate":
         """Вилка должна быть монотонной (та же CHECK-логика, что в БД)."""
@@ -696,6 +797,12 @@ class VacancyPatch(BaseModel):
     def _check_url(cls, value: str | None) -> str | None:
         """Только http(s)-ссылки."""
         return _validate_http_url(value)
+
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, value: str | None) -> str | None:
+        """Название вакансии не может стать пустым или из одних пробелов."""
+        return None if value is None else _require_non_blank(value, "title")
 
     @model_validator(mode="after")
     def _require_change(self) -> "VacancyPatch":
@@ -771,6 +878,12 @@ class RzhdTicketCreate(BaseModel):
     def _check_url(cls, value: str | None) -> str | None:
         """Только http(s)-ссылки на покупку."""
         return _validate_http_url(value)
+
+    @field_validator("direction_from", "direction_to")
+    @classmethod
+    def _check_direction(cls, value: str, info: ValidationInfo) -> str:
+        """Направление не может быть пустым или из одних пробелов."""
+        return _require_non_blank(value, str(info.field_name))
 
     @model_validator(mode="after")
     def _check_window(self) -> "RzhdTicketCreate":
@@ -907,6 +1020,12 @@ class ClassifyPreviewRequest(BaseModel):
     def _check_url(cls, value: str | None) -> str | None:
         """Только http(s)-ссылки."""
         return _validate_http_url(value)
+
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        """Письмо из одних пробелов классифицировать нечего — 422, а не вызов LLM."""
+        return _require_non_blank(value, "text")
 
     @model_validator(mode="after")
     def _check_kind(self) -> "ClassifyPreviewRequest":
@@ -1186,7 +1305,7 @@ FROM rzhd_tickets
 """
 
 SQL_AI_INSTRUCTION: str = """
-SELECT model, fallback_model, max_tokens, temperature
+SELECT prompt, model, fallback_model, max_tokens, temperature
 FROM ai_instructions
 WHERE scope = 'global' AND scope_key = $1
 ORDER BY priority
@@ -1572,9 +1691,11 @@ class AsyncpgGateway:
             args.append(f"%{query}%")
             clauses.append(f"(v.title ILIKE ${len(args)} OR v.company ILIKE ${len(args)})")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        total_sql = "SELECT count(*) FROM vacancies v" + where
+        # S608: в SQL подставляются только константы модуля и позиционные параметры $N,
+        # пользовательские значения уходят аргументами asyncpg (см. args выше).
+        total_sql = "SELECT count(*) FROM vacancies v" + where  # noqa: S608
         page_sql = (
-            f"SELECT {_vacancy_columns('v')} FROM vacancies v{where}"
+            f"SELECT {_vacancy_columns('v')} FROM vacancies v{where}"  # noqa: S608
             f" ORDER BY v.published_at DESC NULLS LAST, v.id DESC"
             f" LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}"
         )
@@ -1705,7 +1826,8 @@ class AsyncpgGateway:
         if only_available:
             clauses.append("seats_available > 0")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        total_sql = "SELECT count(*) FROM rzhd_tickets" + where
+        # S608: where собран из констант и позиционных параметров $N (см. args выше).
+        total_sql = "SELECT count(*) FROM rzhd_tickets" + where  # noqa: S608
         page_sql = (
             SQL_TICKET_SELECT
             + where
@@ -2290,6 +2412,7 @@ FOLDER_SYNC_CONFIG: Path = PROJECT_ROOT / "config" / "orchestrator.json"
 FOLDER_SYNC_TIMEOUT_SEC: float = 180.0
 FOLDER_SYNC_SUMMARY_RE = re.compile(r"папок сохранено=(\d+),\s*ошибок=(\d+)")
 FOLDER_SYNC_DETAIL_CHARS: int = 300
+FOLDER_SYNC_SUMMARY_LINE_RE = re.compile(r"SYNC-FOLDERS:[^\r\n]*")
 
 
 @dataclass(slots=True)
@@ -2304,12 +2427,18 @@ class FolderSyncRun:
     timed_out: bool = False
 
 
-def _tail_line(output: str) -> str | None:
-    """Последняя непустая строка лога (в ``detail`` не тащим весь вывод)."""
-    for line in reversed(output.splitlines()):
-        text = line.strip()
-        if text:
-            return text[:FOLDER_SYNC_DETAIL_CHARS]
+def _folder_sync_detail(output: str, exit_code: int) -> str | None:
+    """Безопасная причина для ``detail``: без путей ФС и сырых текстов ошибок.
+
+    ``stderr`` воркера может содержать внутренние пути и стектрейсы, а клиенту
+    API достаточно счётчиков: берём только строку-сводку ``SYNC-FOLDERS: ...``
+    либо код выхода процесса.
+    """
+    match = FOLDER_SYNC_SUMMARY_LINE_RE.search(output)
+    if match is not None:
+        return match.group(0).strip()[:FOLDER_SYNC_DETAIL_CHARS]
+    if exit_code != 0:
+        return f"ошибка синхронизации (код выхода {exit_code})"
     return None
 
 
@@ -2345,7 +2474,7 @@ async def run_folder_sync(
             folders_saved=None,
             failures=0,
             duration_ms=0,
-            detail=f"скрипт не найден: {FOLDER_SYNC_SCRIPT}",
+            detail="скрипт синхронизации не найден",
         )
 
     process = await asyncio.create_subprocess_exec(
@@ -2386,8 +2515,8 @@ async def run_folder_sync(
         detail: str | None = f"таймаут синхронизации ({timeout_sec:g} с)"
         exit_code = -1
     else:
-        detail = _tail_line(output)
         exit_code = int(process.returncode or 0)
+        detail = _folder_sync_detail(output, exit_code)
 
     return FolderSyncRun(
         exit_code=exit_code,
@@ -2400,6 +2529,38 @@ async def run_folder_sync(
 
 
 router = APIRouter(prefix=API_PREFIX)
+
+# Пробы живости/готовности живут в корне (не под /api/v1) и не попадают в OpenAPI:
+# их дёргают Docker HEALTHCHECK и reverse-proxy без API-ключа.
+system_router = APIRouter(tags=["system"], include_in_schema=False)
+
+
+@system_router.get("/healthz", response_model=ProbeResponse, summary="Liveness-проба процесса")
+async def healthz() -> ProbeResponse:
+    """Лёгкая проверка живости: процесс отвечает, БД не трогаем (всегда 200)."""
+    return ProbeResponse(status="ok")
+
+
+@system_router.get(
+    "/readyz",
+    response_model=ProbeResponse,
+    summary="Readiness-проба: SELECT 1 к PostgreSQL",
+    responses={503: {"description": "PostgreSQL недоступна (db_unavailable)"}},
+)
+async def readyz(request: Request) -> ProbeResponse:
+    """Готовность принимать трафик: реальный ``SELECT 1``; нет БД — 503.
+
+    В отличие от ``/healthz`` (только «процесс жив»), ``/readyz`` проверяет
+    зависимость от PostgreSQL, поэтому балансировщик/оркестратор не шлёт трафик
+    в инстанс, который не может обслужить запросы данных.
+    """
+    gateway = getattr(request.app.state, "gateway", None)
+    if gateway is None:
+        raise DatabaseUnavailable(
+            "пул asyncpg не создан: DATABASE_URL не задан или PostgreSQL недоступна"
+        )
+    await gateway.ping()
+    return ProbeResponse(status="ok")
 
 
 # ---------------------------------------------------------------------------
@@ -2742,9 +2903,28 @@ async def _database_unavailable_handler(
 
 
 async def _llm_unavailable_handler(request: Request, exc: LlmUnavailable) -> JSONResponse:
-    """502 ``llm_unavailable``: провайдер и промпты в ответ не попадают."""
-    return JSONResponse(status_code=http_status.HTTP_502_BAD_GATEWAY,
-                        content=_error_payload("llm_unavailable", str(exc)))
+    """502 ``llm_unavailable``: сырой текст ошибки провайдера остаётся в логе сервера."""
+    print(f"[api] LLM недоступна: {type(exc).__name__}: {mask_secrets(str(exc))}")
+    return JSONResponse(
+        status_code=http_status.HTTP_502_BAD_GATEWAY,
+        content=_error_payload(
+            "llm_unavailable",
+            "LLM недоступна: модели не вернули валидный ответ",
+        ),
+    )
+
+
+async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """500 ``internal_error``: детали — в логе сервера, наружу — только конверт."""
+    print(
+        f"[api] необработанная ошибка {request.method} {request.url.path}: "
+        f"{type(exc).__name__}: {mask_secrets(str(exc))}"
+    )
+    return JSONResponse(
+        status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=_error_payload("internal_error", "внутренняя ошибка сервера"),
+        headers=dict(SECURITY_HEADERS),
+    )
 
 
 async def _startup(app: FastAPI, settings: ApiSettings) -> None:
@@ -2753,6 +2933,17 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
     Сбой любого шага не валит сервис: ``/health`` покажет ``degraded``,
     эндпоинты данных вернут 503/502 — это осознанное поведение MVP.
     """
+    raw_access_key = str(os.environ.get("API_ACCESS_KEY", "")).strip()
+    if raw_access_key.upper() in _SECRET_PLACEHOLDERS:
+        print(
+            "[api] API_ACCESS_KEY содержит плейсхолдер CHANGE_ME — значение считается "
+            "незаданным (задайте реальный ключ в .env)"
+        )
+    if settings.is_production and not settings.api_access_key:
+        print(
+            "[api] ВНИМАНИЕ: ENV_MODE=production без валидного API_ACCESS_KEY — "
+            "/api/v1/* закрыт (401, fail-closed)"
+        )
     if settings.database_url:
         try:
             import asyncpg  # noqa: PLC0415 - опциональная тяжёлая зависимость
@@ -2767,7 +2958,7 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
         except Exception as exc:  # noqa: BLE001 - сеть/авторизация/нет пакета
             print(
                 f"[api] PostgreSQL недоступна ({settings.masked_dsn}): "
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {mask_secrets(str(exc))}"
             )
         else:
             app.state.pool = pool
@@ -2780,7 +2971,7 @@ async def _startup(app: FastAPI, settings: ApiSettings) -> None:
         try:
             app.state.llm = OpenRouterLlmClient(settings)
         except Exception as exc:  # noqa: BLE001 - нет пакета openai/битые настройки
-            print(f"[api] LLM-клиент не создан: {type(exc).__name__}: {exc}")
+            print(f"[api] LLM-клиент не создан: {type(exc).__name__}: {mask_secrets(str(exc))}")
         else:
             print(
                 f"[api] LLM провайдер {settings.provider} ({settings.base_url}), "
@@ -2806,6 +2997,57 @@ async def _shutdown(app: FastAPI) -> None:
         app.state.llm = None
 
 
+def _requires_api_key(request: Request, settings: ApiSettings) -> bool:
+    """Нужно ли отклонить запрос из-за отсутствия/несовпадения ``X-API-Key``.
+
+    Защищаются только ручки данных под ``/api/v1/*``: пробы ``/healthz`` и
+    ``/readyz`` (см. :data:`PUBLIC_HEALTH_PATHS`), CORS-preflight ``OPTIONS`` и
+    документация остаются доступными. Без ``API_ACCESS_KEY`` в development режим
+    открыт, а в production действует fail-closed: любой запрос к ``/api/v1/*`` → 401.
+    """
+    if not settings.api_key_required:
+        return False
+    if request.method == "OPTIONS":
+        return False
+    path = request.url.path
+    if path in PUBLIC_HEALTH_PATHS:
+        return False
+    if not (path == API_PREFIX or path.startswith(f"{API_PREFIX}/")):
+        return False
+    if not settings.api_access_key:
+        # Production без валидного ключа (пусто или плейсхолдер CHANGE_ME) — fail-closed.
+        return True
+    provided = request.headers.get(API_KEY_HEADER, "")
+    # Сравнение постоянного времени: ключ не утекает по таймингу ответа.
+    return not hmac.compare_digest(provided.encode("utf-8"), settings.api_access_key.encode("utf-8"))
+
+
+def _unauthorized_response() -> JSONResponse:
+    """401 в едином конверте: без подсказок о значении ключа."""
+    return JSONResponse(
+        status_code=http_status.HTTP_401_UNAUTHORIZED,
+        content=_error_payload("unauthorized", "требуется корректный заголовок X-API-Key"),
+        headers={"WWW-Authenticate": "ApiKey"},
+    )
+
+
+def _install_security_middleware(app: FastAPI, settings: ApiSettings) -> None:
+    """Middleware: опциональный ``X-API-Key`` + базовые security-заголовки ответа."""
+
+    @app.middleware("http")
+    async def security_middleware(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """Проверяет ключ до обработчика и добавляет заголовки в любой ответ."""
+        if _requires_api_key(request, settings):
+            response: Response = _unauthorized_response()
+        else:
+            response = await call_next(request)
+        for header, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(header, value)
+        return response
+
+
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
     """Собирает ASGI-приложение: CORS, обработчики ошибок, роутер, lifespan."""
     resolved = settings if settings is not None else ApiSettings.from_env()
@@ -2819,6 +3061,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         finally:
             await _shutdown(app)
 
+    # В production публичные Swagger/ReDoc/OpenAPI выключены (см. docs/RUNBOOK.md).
+    docs_enabled = not resolved.is_production
     app = FastAPI(
         title="AI Dev Navigator API",
         description=(
@@ -2828,14 +3072,17 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         ),
         version=resolved.version,
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.settings = resolved
     app.state.gateway = None
     app.state.llm = None
     app.state.pool = None
+    # Порядок важен: middleware, добавленные позже, становятся внешними, поэтому
+    # CORSMiddleware регистрируется последним и навешивает CORS даже на 401.
+    _install_security_middleware(app, resolved)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(resolved.cors_origins),
@@ -2846,7 +3093,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     )
     app.add_exception_handler(DatabaseUnavailable, _database_unavailable_handler)
     app.add_exception_handler(LlmUnavailable, _llm_unavailable_handler)
+    app.add_exception_handler(Exception, _unhandled_error_handler)
     app.include_router(router)
+    app.include_router(system_router)
     return app
 
 

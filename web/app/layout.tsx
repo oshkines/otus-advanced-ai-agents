@@ -4,6 +4,7 @@ import type { ReactElement, ReactNode } from "react";
 
 import "./globals.css";
 
+import { OperatorLoginModal } from "@/components/auth/OperatorLoginModal";
 import { AuroraBackdrop } from "@/components/layout/AuroraBackdrop";
 import { MotionProvider } from "@/components/providers/MotionProvider";
 
@@ -72,6 +73,8 @@ export default function RootLayout({
         <MotionProvider>
           <AuroraBackdrop />
           {children}
+          {/* Экран входа оператора: всплывает, если серверный прокси ответил 401. */}
+          <OperatorLoginModal />
         </MotionProvider>
       </body>
     </html>

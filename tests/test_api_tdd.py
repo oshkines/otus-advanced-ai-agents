@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 import httpx
 import pytest
@@ -1263,6 +1263,47 @@ def test_ai_classify_preview_budget_from_db() -> None:
         body = response.json()
         assert body["ai"]["max_tokens"] == 137
         assert llm.calls[0]["max_tokens"] == 137
+
+    run(scenario)
+
+
+def test_ai_classify_preview_prompt_from_db() -> None:
+    """Системный промпт из `ai_instructions` реально уходит в LLM (не дефолт из кода)."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        marker = "PROMPT-FROM-DB: классифицируй письмо по регламенту 2026."
+        gateway.instruction = {**INSTRUCTION_ROW, "prompt": marker}
+        llm = FakeLlm()
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        assert response.status_code == 200, response.text[:300]
+        system_message = llm.calls[0]["messages"][0]
+        assert system_message["role"] == "system"
+        assert marker in system_message["content"], "промпт из ai_instructions не дошёл до LLM"
+        assert api.DEFAULT_CLASSIFIER_PROMPT not in system_message["content"]
+        # Шлюз обязан выбирать колонку prompt: иначе значение из БД не прочитать.
+        assert "prompt" in api.SQL_AI_INSTRUCTION.lower()
+
+    run(scenario)
+
+
+def test_ai_classify_preview_prompt_default_fallback() -> None:
+    """Строки `ai_instructions` нет → действует дефолтный промпт из кода."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        gateway.instruction = None
+        llm = FakeLlm()
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        assert response.status_code == 200, response.text[:300]
+        system_message = llm.calls[0]["messages"][0]
+        assert api.DEFAULT_CLASSIFIER_PROMPT in system_message["content"]
 
     run(scenario)
 
