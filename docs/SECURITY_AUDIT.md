@@ -7,6 +7,9 @@
 
 ## 1. Сводка
 
+> **Статус:** таблицы §1, §5 и §7 отражают **состояние на этапе первичного аудита
+> (до исправлений)**. Что уже закрыто и чем подтверждено — см. §9 «Этап 2».
+
 | Проверка | Команда | Фактический результат |
 |---|---|---|
 | Python-зависимости | `.\.venv\Scripts\python.exe -m pip_audit -r requirements.txt` | `No known vulnerabilities found`, **exit 0** (32 пакета, 0 уязвимостей) |
@@ -88,6 +91,9 @@ NPM_AUDIT_EXIT=1
 
 ## 5. Заголовки ответа и CORS
 
+> **Состояние на этапе первичного аудита (до исправлений, см. §9):** security-заголовки,
+> отключение `/docs` в production и `X-API-Key` добавлены позже — актуальный статус в §9.
+
 Факт (инспекция собранного приложения `create_app(ApiSettings(api_key="x"))`):
 
 ```
@@ -135,6 +141,11 @@ $ .\.venv\Scripts\python.exe -m ruff check --select S,BLE --statistics api/ agen
 
 ## 7. OWASP Top 10:2025 — статус по категориям
 
+> **Состояние на этапе первичного аудита (до исправлений, см. §9):** таблица фиксирует
+> находки первого прогона. Часть из них закрыта в этапе 2 (security-заголовки, `/docs`
+> в production, `X-API-Key`, health-пробы, санитайзинг логов LLM, сессия оператора
+> дашборда, rate limiter) — факты проверки перечислены в §9.
+
 | Категория (2025) | Статус | Факты и что осталось сделать |
 |---|---|---|
 | **A01:2025 Broken Access Control** | ⚠ частично (принято для MVP) | Роль `navigator_worker` + RLS на 7 таблицах, least privilege (нет `DELETE` на журналах, column-level `UPDATE` только на 3 колонки `mail_accounts`), `DELETE /vacancies/{id}` — мягкое скрытие (`is_ignored`), RLS каскадом скрывает папки/письма выключенного ящика. Но аутентификации нет вовсе: любой, кто достучался до порта 8000, читает и пишет данные в рамках RLS → до публикации нужен API-key в заголовке или mTLS на reverse-proxy (`docs/api_spec.md` §8.1) |
@@ -172,9 +183,15 @@ $ .\.venv\Scripts\python.exe -m ruff check --select S,BLE --statistics api/ agen
 | A02: `/docs`, `/redoc`, `/openapi.json` открыты | При `ENV_MODE=production` `docs_url`/`redoc_url`/`openapi_url=None`; в development остаются включёнными | `test_swagger_enabled_in_development_and_disabled_in_production` |
 | A01/A07: нет аутентификации | Опциональный `X-API-Key`: при заданной `API_ACCESS_KEY` все `/api/v1/*` требуют совпадения заголовка (`hmac.compare_digest`, 401 `unauthorized` в едином конверте); `/healthz`, `/readyz` и CORS-preflight открыты; без `API_ACCESS_KEY` — открытый режим. Фронтенд отправляет ключ из серверной `API_ACCESS_KEY` (`web/lib/api/client.ts`, Route Handlers `web/app/api/**`); префикса `NEXT_PUBLIC_` у переменной нет, в браузерный бандл ключ не инлайнится | `test_api_key_is_optional_without_env_variable`, `test_api_key_guards_api_v1_but_not_health_probes`, `test_api_key_protects_legacy_health_route_under_api_v1` |
 | Production-контур: health-пробы | `GET /healthz` → `200 {"status":"ok"}` (БД не трогает); `GET /readyz` → реальный `SELECT 1` (`ping()`), при отказе БД `503 db_unavailable`. Вне `/api/v1`, в OpenAPI не публикуются | `test_healthz_liveness_does_not_touch_database`, `test_readyz_runs_select_1_and_reports_ready`, `test_readyz_returns_503_when_database_is_unavailable`, `test_readyz_with_broken_asyncpg_pool_returns_503` |
-| Эксплуатация и supply chain | `Dockerfile.api` (non-root `appuser`, `HEALTHCHECK /healthz`), `web/Dockerfile` (multi-stage `node:20-alpine`, non-root `nextjs`), `docker-compose.yml` (`restart: unless-stopped`, `no-new-privileges`, `cap_drop: ALL`, порты на `127.0.0.1`, `env_file: .env`), `.dockerignore` (корень и `web/`), `.github/workflows/ci.yml` (ruff + pytest + pip-audit, npm ci + typecheck + build + npm audit), `docs/RUNBOOK.md` | `ruff check api/ agents/ tests/` → exit 0; `pytest -q` → **60 passed**, exit 0 |
+| Эксплуатация и supply chain | `Dockerfile.api` (non-root `appuser`, `HEALTHCHECK /healthz`), `web/Dockerfile` (multi-stage `node:20-alpine`, non-root `nextjs`), `docker-compose.yml` (`restart: unless-stopped`, `no-new-privileges`, `cap_drop: ALL`, порты на `127.0.0.1`, `env_file: .env`), `.dockerignore` (корень и `web/`), `.github/workflows/ci.yml` (ruff + pytest + pip-audit, npm ci + typecheck + build + npm audit), `docs/RUNBOOK.md` | `ruff check api/ agents/ tests/` → exit 0; `pytest -q` → **70 passed**, exit 0 |
+| A09: утечка ключа провайдера в лог LLM | `mask_secrets()` в `api/main.py` (маскирует `sk-…`, `Bearer …`, `token=…`, `api_key=…` → `***` в `stdout` обработчиков `502 llm_unavailable` и `500 internal_error`) | `tests/test_blind_spots.py::test_llm_unavailable_log_masks_secrets` (проверка через `capsys`: `sk-live-…` не попадает в лог и ответ) |
+| A01/A07: открытый серверный прокси Next.js подставлял `API_ACCESS_KEY` любому анонимному клиенту | Сессия оператора: `web/lib/auth/session.ts` (HMAC-SHA256 на `node:crypto`, `httpOnly`+`sameSite=lax` cookie `nav_operator_session`), `POST /api/auth/login` (`crypto.timingSafeEqual`, `401` при неверном пароле и fail-closed при пустом `OPERATOR_PASSWORD`), `POST /api/auth/logout`; `web/lib/api/server-proxy.ts` проверяет сессию до подстановки `X-API-Key` (`401` без обращения к FastAPI; заголовок `X-Operator-Password` — только non-production); UI-модалка `web/components/auth/OperatorLoginModal.tsx` показывается при `401`; e2e-сценарии логинятся через `/api/auth/login` | `web/lib/auth/session.ts`, `web/lib/api/server-proxy.ts`, `web/app/api/auth/**`, `tests/e2e/test_golden.py::operator_login`; `npm run typecheck` и `npm run build` → exit 0 |
+| A06: нет rate limiting на дорогих ручках | In-memory лимитер по IP в `web/lib/api/server-proxy.ts`: 15 запросов/мин на `/api/v1/ai/classify-preview` и `/api/v1/mail/sync-folders` → `429 rate_limited` с `Retry-After`; тем же лимитером ограничен перебор пароля `POST /api/auth/login` (10/мин) | `web/lib/api/server-proxy.ts::checkRateLimit`, `web/app/api/auth/login/route.ts` |
+| A01: path traversal через `%2F` в прокси | `web/app/api/backend/[...path]/route.ts`: каждый сегмент только `[A-Za-z0-9._-]` (без `/`, `\`, `..`, `%`), итоговый путь — `^/api/v1/<сегмент>(/<сегмент>)*$` (иначе `404`) | `web/app/api/backend/[...path]/route.ts::isSafeSegment`, `SEGMENT_PATTERN`, `TARGET_PATTERN` |
 
 Остаётся открытым (вне объёма этапа 2): обновление `next` до 16.x (закрывает вложенный
-`postcss` и moderate-находки `next`), rate limiting на `/ai/classify-preview` и
-`/mail/sync-folders`, generic-обработчик 500, структурное логирование, CSP/HSTS на
-reverse-proxy (описаны в `docs/RUNBOOK.md`), TLS до PostgreSQL.
+`postcss` и moderate-находки `next`), структурное логирование, CSP/HSTS на
+reverse-proxy (описаны в `docs/RUNBOOK.md`), TLS до PostgreSQL. Закрыто в этапе 3
+(по итогам независимого AI-ревью): санитайзинг логов LLM, сессия оператора дашборда,
+rate limiter на `/api/ai/classify-preview` и `/api/backend/api/v1/mail/sync-folders`,
+path traversal через `%2F`, generic-обработчик 500 (`internal_error`).

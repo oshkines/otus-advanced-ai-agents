@@ -49,21 +49,33 @@ nano .env
 
 | Переменная | Пример | Комментарий |
 |---|---|---|
-| `DATABASE_URL` | `postgresql://navigator_worker:<pass>@<host>:5432/ai_dev_orchestrator` | роль `navigator_worker` + RLS |
+| `DATABASE_URL` | `postgresql://navigator_worker:<pass>@<host>:5432/ai_dev_navigator` | роль `navigator_worker` + RLS |
 | `ENV_DEEPSEEK_API_KEY` | `sk-...` | ключ LLM для AI-фичи |
 | `API_ACCESS_KEY` | `openssl rand -hex 32` | включает защиту `X-API-Key` для `/api/v1/*`; пусто = открытый режим |
+| `OPERATOR_PASSWORD` | `openssl rand -base64 24` | **обязательно заменить дефолт** `dev-operator-password` из `.env.example`: пароль входа оператора дашборда, закрывает серверные прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`); пусто = fail-closed (401 на всё) |
 | `API_CORS_ORIGINS` | `https://dashboard.example.com` | origin дашборда для CORS-preflight браузерных запросов (значение дополняет дефолтный список из `api/main.py`) |
 | `NEXT_PUBLIC_API_URL` | `https://api.example.com` | адрес API «снаружи» (инлайнится в сборку `web`) |
 | `ENV_MODE` | `production` | `services.api.environment` в compose всё равно форсирует `production` |
 
 `docker-compose.yml` читает `.env` двумя способами: `env_file` для `api`
-(секреты не вшиваются в образ) и подстановка `${API_ACCESS_KEY}` в `environment`
-сервиса `web` — ключ доступа к дашборду и к API всегда один. Сервис `web`
-намеренно **не** получает `.env`: фронтенду не нужны DSN и ключ LLM, а
-`API_ACCESS_KEY` приходит в контейнер через `environment` (рантайм) и читается
-только серверными Route Handlers Next.js (`web/app/api/**`) и Server Components.
-Префикса `NEXT_PUBLIC_` у переменной нет, поэтому ключ **не** инлайнится в
-клиентский браузерный бандл и не передаётся build-аргументом Docker.
+(секреты не вшиваются в образ) и подстановка `${API_ACCESS_KEY}` /
+`${OPERATOR_PASSWORD}` в `environment` сервиса `web` — ключ доступа к дашборду
+и к API всегда один. Сервис `web` намеренно **не** получает `.env`: фронтенду
+не нужны DSN и ключ LLM, а `API_ACCESS_KEY` и `OPERATOR_PASSWORD` приходят в
+контейнер через `environment` (рантайм) и читаются только серверными Route
+Handlers Next.js (`web/app/api/**`) и Server Components. Префикса `NEXT_PUBLIC_`
+у переменных нет, поэтому они **не** инлайнятся в клиентский браузерный бандл и не
+передаются build-аргументом Docker.
+
+> ⚠ **`OPERATOR_PASSWORD` на VPS обязателен к замене.** Дефолт
+> `dev-operator-password` из `.env.example` предназначен только для локальной
+> разработки и CI. Перед `docker compose up -d` сгенерируйте случайный пароль
+> (`openssl rand -base64 24`), впишите его в `.env` и пересоздайте `web`
+> (`docker compose up -d --force-recreate web`). Пустое значение переменной
+> закрывает прокси-ручки полностью (fail-closed → `401`), поэтому «пусто» —
+> рабочий, но нежелательный режим: дашборд потеряет интерактивные формы.
+> Смена `OPERATOR_PASSWORD` (или `API_ACCESS_KEY`) инвалидирует все выданные
+> cookie-сессии `nav_operator_session` — операторам нужно войти заново.
 
 ## 3. Сборка и запуск
 
@@ -75,7 +87,7 @@ docker compose ps          # api и web должны быть healthy
 docker compose logs -f api # Ctrl+C для выхода
 ```
 
-Ожидаемо в логах `api`: `[api] PostgreSQL подключена: <host>:5432/ai_dev_orchestrator`,
+Ожидаемо в логах `api`: `[api] PostgreSQL подключена: <host>:5432/ai_dev_navigator`,
 `[api] LLM провайдер deepseek ...`. Если БД недоступна — сервис поднимется, но
 `/readyz` вернёт `503`, а ручки данных — `503 db_unavailable` (см. §6).
 
@@ -177,6 +189,7 @@ curl -s -o /dev/null -w "preflight -> %{http_code}\n" -X OPTIONS \
 
 ```bash
 export API_ACCESS_KEY="$(grep -E '^API_ACCESS_KEY=' .env | cut -d= -f2-)"
+export OPERATOR_PASSWORD="$(grep -E '^OPERATOR_PASSWORD=' .env | cut -d= -f2-)"
 
 # 1) Liveness: процесс жив, БД не трогает → 200 {"status":"ok"}
 curl -fsS http://127.0.0.1:8000/healthz
@@ -200,6 +213,14 @@ curl -fsS -H "X-API-Key: ${API_ACCESS_KEY}" http://127.0.0.1:8000/api/v1/dashboa
 # 7) Проверка HTTPS-контура через reverse-proxy
 curl -fsS -o /dev/null -w "https dashboard -> %{http_code}\n" https://dashboard.example.com/
 curl -fsS -o /dev/null -w "https healthz   -> %{http_code}\n" https://api.example.com/healthz
+
+# 8) Серверный прокси дашборда закрыт сессией оператора:
+#    без cookie → 401 unauthorized, вход по паролю → 200 + Set-Cookie nav_operator_session
+curl -s -o /dev/null -w "web proxy no-session -> %{http_code}\n" \
+  http://127.0.0.1:3000/api/backend/api/v1/health
+curl -s -D - -o /dev/null -H "Content-Type: application/json" \
+  -d "{\"password\":\"${OPERATOR_PASSWORD}\"}" \
+  http://127.0.0.1:3000/api/auth/login | grep -iE "^(HTTP/|set-cookie:)" | head -n 2
 ```
 
 Чек-лист приёмки релиза:
@@ -212,6 +233,9 @@ curl -fsS -o /dev/null -w "https healthz   -> %{http_code}\n" https://api.exampl
 | `GET /docs`, `/redoc`, `/openapi.json` | `404` (`ENV_MODE=production`) |
 | `/api/v1/*` без `X-API-Key` (если `API_ACCESS_KEY` задан) | `401 {"detail":{"code":"unauthorized",...}}` |
 | `/api/v1/*` с корректным `X-API-Key` | `200` |
+| `GET /api/backend/api/v1/health` (прокси `web`) без сессии | `401 {"detail":{"code":"unauthorized",...}}` без обращения к FastAPI |
+| `POST /api/auth/login` с верным `OPERATOR_PASSWORD` | `200 {"ok":true}` и `Set-Cookie: nav_operator_session=...; HttpOnly; SameSite=Lax` |
+| `POST /api/auth/login` с неверным паролем | `401 {"detail":{"code":"unauthorized",...}}` |
 | Ответы API | есть `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` |
 
 ## 6. Обновление релиза (rolling update на одном хосте)
@@ -271,6 +295,8 @@ docker compose ps
 | `api` unhealthy | `docker compose logs api` | искать стек при старте: битый `.env`, нет пакета, занят порт |
 | `/readyz` → 503 `db_unavailable` | `docker compose logs api` | проверить `DATABASE_URL`, доступность PostgreSQL и `pg_hba.conf` |
 | `/api/v1/*` → 401 | — | запрос без `X-API-Key`; сверить `API_ACCESS_KEY` в `.env`: одно и то же значение получают `api` (`env_file`) и `web` (`environment`); ключ передаётся в рантайме, пересборка `web` не нужна |
+| Формы дашборда → `401 unauthorized`, в браузере показан экран «Вход оператора» | `docker compose logs web` | `OPERATOR_PASSWORD` не задан (fail-closed) или не совпадает у оператора; задать в `.env`, пересоздать `web` (`docker compose up -d --force-recreate web`) и войти заново — старая cookie инвалидируется при смене пароля |
+| Формы дашборда → `429 rate_limited` | — | сработал in-memory лимитер Next.js: 15 запросов/мин на IP для `/api/ai/classify-preview` и `/api/backend/api/v1/mail/sync-folders`; подождать минуту (`Retry-After`) |
 | Формы дашборда падают с сетевой ошибкой / preflight | `docker compose logs api` | добавить origin дашборда в `API_CORS_ORIGINS=https://dashboard.example.com` (`.env`) и пересоздать `api` (см. §4) |
 | Дашборд показывает «API offline» | `docker compose logs web` | `NEXT_PUBLIC_API_URL` должен быть публичным HTTPS-адресом API; пересобрать `web` |
 | 404 на `/docs` в production | — | ожидаемое поведение; для отладки временно переопределить `ENV_MODE=development` локально |

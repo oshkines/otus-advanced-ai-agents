@@ -14,7 +14,13 @@
 
 Переменные окружения:
     E2E_BASE_URL  — адрес фронтенда (по умолчанию http://127.0.0.1:3000);
-    E2E_HEADED=1  — показать окно браузера (отладка).
+    E2E_HEADED=1  — показать окно браузера (отладка);
+    E2E_OPERATOR_PASSWORD — пароль оператора для POST /api/auth/login
+                            (по умолчанию дефолт из .env.example: dev-operator-password).
+
+Авторизация: прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) закрыты сессией
+оператора, поэтому каждый golden-сценарий перед проверкой страниц логинится через
+`POST /api/auth/login` (httpOnly cookie `nav_operator_session`).
 """
 
 from __future__ import annotations
@@ -33,6 +39,9 @@ from playwright.sync_api import Browser, Page, Request, Route, sync_playwright
 
 DEFAULT_BASE_URL: str = "http://127.0.0.1:3000"
 DEFAULT_TIMEOUT_MS: int = 20_000
+OPERATOR_PASSWORD_ENV: str = "E2E_OPERATOR_PASSWORD"
+DEFAULT_OPERATOR_PASSWORD: str = "dev-operator-password"
+LOGIN_PATH: str = "/api/auth/login"
 # LLM-каскад: 15 с × 3 попытки × 2 модели + backoff — ждём вердикт с запасом.
 AI_TIMEOUT_MS: int = 150_000
 DESKTOP_VIEWPORT: dict[str, int] = {"width": 1440, "height": 900}
@@ -200,6 +209,24 @@ def goto(page: Page, url: str) -> None:
     assert response.ok, f"{url} вернул HTTP {response.status}"
 
 
+def operator_login(page: Page, base_url: str) -> None:
+    """Логин оператора: `POST /api/auth/login` → httpOnly cookie сессии в контексте.
+
+    Прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) без сессии отвечают
+    `401 unauthorized`, поэтому golden-сценарии авторизуются до открытия страниц.
+    Пароль берётся из `E2E_OPERATOR_PASSWORD` (дефолт — из `.env.example`).
+    """
+    password = os.environ.get(OPERATOR_PASSWORD_ENV, DEFAULT_OPERATOR_PASSWORD).strip()
+    response = page.request.post(f"{base_url}{LOGIN_PATH}", data={"password": password})
+    if response.status == 401:
+        pytest.fail(
+            f"POST {LOGIN_PATH} → 401: пароль оператора отклонён. "
+            f"Сверьте {OPERATOR_PASSWORD_ENV} с OPERATOR_PASSWORD в окружении web/ "
+            "(дефолт локальной разработки — dev-operator-password)."
+        )
+    assert response.ok, f"POST {LOGIN_PATH} → HTTP {response.status}: {response.text()[:200]}"
+
+
 # ---------------------------------------------------------------------------
 # G1. Главный дашборд `/`: бейдж API и 19 папок почты.
 # ---------------------------------------------------------------------------
@@ -207,6 +234,7 @@ def test_g1_dashboard_api_badge_and_mail_folders(
     page: Page, base_url: str, page_errors: list[str]
 ) -> None:
     """G1: `API online` + 19 папок, либо корректный fallback при выключенном API."""
+    operator_login(page, base_url)
     goto(page, f"{base_url}/")
     state = api_state(page)
     badge_text = api_badge_text(page)
@@ -239,6 +267,7 @@ def test_g2_email_folders_and_counters(
     page: Page, base_url: str, page_errors: list[str]
 ) -> None:
     """G2: список папок IMAP со счётчиками и живые счётчики писем (или fallback)."""
+    operator_login(page, base_url)
     goto(page, f"{base_url}/email")
     state = api_state(page)
     badge_text = api_badge_text(page)
@@ -283,7 +312,12 @@ def test_g2_email_folders_and_counters(
 # G3. `/email`: AI-классификация письма (Structured Output).
 # ---------------------------------------------------------------------------
 def _wait_for_ai_result(page: Page, form: Any, result: Any) -> None:
-    """Ждёт вердикт ИИ; ``SKIPPED``, если LLM не настроена (``llm_unavailable``)."""
+    """Ждёт вердикт ИИ; ``SKIPPED`` только при недоступности внешней LLM (502).
+
+    Пропуск допустим лишь для ``llm_unavailable`` / ``502`` (провайдер LLM не
+    ответил). Любая другая ошибка формы (``401``, ``422``, ``500``, таймаут) —
+    это дефект, поэтому тест падает ``pytest.fail``, а не маскируется ``skip``.
+    """
     deadline = time.monotonic() + AI_TIMEOUT_MS / 1000
     status_locator = page.locator('[data-testid="ai-classify-status"]')
     while time.monotonic() < deadline:
@@ -291,8 +325,8 @@ def _wait_for_ai_result(page: Page, form: Any, result: Any) -> None:
             return
         status_text = status_locator.inner_text().strip()
         if form.get_attribute("data-state") == "error":
-            if "llm_unavailable" in status_text or "FastAPI" in status_text:
-                pytest.skip(f"LLM недоступна на стенде: {status_text}")
+            if "llm_unavailable" in status_text or "502" in status_text:
+                pytest.skip(f"LLM недоступна на стенде (502 llm_unavailable): {status_text}")
             pytest.fail(f"AI-классификация вернула ошибку: {status_text}")
         page.wait_for_timeout(500)
     pytest.fail("вердикт ИИ не появился за отведённое время (LLM не ответила)")
@@ -302,6 +336,7 @@ def test_g3_ai_classification_verdict(
     page: Page, base_url: str, page_errors: list[str]
 ) -> None:
     """G3: текст письма → кнопка → структурированный вердикт с категорией и выжимкой."""
+    operator_login(page, base_url)
     goto(page, f"{base_url}/email")
     if api_state(page) != "online":
         pytest.skip("G3 требует работающий FastAPI (бейдж API offline / fallback)")
@@ -371,6 +406,7 @@ def test_g4_xss_payload_rendered_as_text_and_no_horizontal_scroll(
     page: Page, base_url: str, page_errors: list[str]
 ) -> None:
     """G4: HTML-теги из API видны текстом, скрипты не исполняются, 375px без скролла."""
+    operator_login(page, base_url)
     page.set_viewport_size(MOBILE_VIEWPORT)
     _mock_ai_response(page)
 

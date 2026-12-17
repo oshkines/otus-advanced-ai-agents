@@ -1148,3 +1148,38 @@ def test_llm_unavailable_error_does_not_leak_provider_details() -> None:
 
     run(scenario)
 
+
+def test_llm_unavailable_log_masks_secrets(capsys: pytest.CaptureFixture[str]) -> None:
+    """Лог `[api] LLM недоступна: ...` не печатает ключ провайдера в открытом виде (`capsys`)."""
+    secret_key = "sk-live-0123456789abcdef"
+    bodies: dict[str, str] = {}
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        failure = RuntimeError(
+            f"provider says: Authorization: Bearer {secret_key}; "
+            f"https://api.deepseek.com/v1/chat?token=tok-{secret_key}&api_key={secret_key}"
+        )
+        llm = FakeLlm(
+            responses={
+                "deepseek-chat": [failure, failure, failure],
+                "deepseek-reasoner": [failure, failure, failure],
+            }
+        )
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+        bodies["text"] = response.text
+
+    run(scenario)
+    captured = capsys.readouterr()
+
+    assert "[api] LLM недоступна" in captured.out, "обработчик обязан писать причину в лог"
+    assert "sk-live" not in bodies["text"], "ключ не должен попадать в ответ 502"
+    assert "sk-live" not in captured.out, "ключ sk-live-… не должен попадать в stdout"
+    assert "sk-live" not in captured.err
+    assert "tok-" not in captured.out, "query-параметр token=… должен маскироваться"
+    assert "***" in captured.out, "секреты заменяются на ***"
+    assert api.mask_secrets(f"token={secret_key}") == "***"
+    assert api.mask_secrets(f"Bearer {secret_key}") == "***"
+

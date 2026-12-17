@@ -4,12 +4,14 @@
 #   * порты опубликованы только на loopback 127.0.0.1 — наружу смотрит reverse-proxy
 #     (Caddy/Nginx с HTTPS), контейнеры не доступны из интернета напрямую;
 #   * no-new-privileges + сброс Linux capabilities — процесс не может повысить права;
-#   * секреты API (DATABASE_URL, ENV_DEEPSEEK_API_KEY, API_ACCESS_KEY) читаются из .env
-#     через env_file и НЕ вшиваются в образ;
+#   * секреты API (DATABASE_URL, ENV_DEEPSEEK_API_KEY, API_ACCESS_KEY, OPERATOR_PASSWORD)
+#     читаются из .env через env_file/подстановку и НЕ вшиваются в образ;
 #   * web не получает .env: дашборду не нужны ни DSN PostgreSQL, ни ключ LLM;
-#     API_ACCESS_KEY приходит в web через environment (рантайм) и читается только
-#     серверными Route Handlers Next.js — в браузерный бандл ключ не инлайнится
-#     (у переменной нет префикса NEXT_PUBLIC_; build-аргументом ключ НЕ передаётся).
+#     API_ACCESS_KEY и OPERATOR_PASSWORD приходят в web через environment (рантайм)
+#     и читаются только серверными Route Handlers Next.js — в браузерный бандл они
+#     не инлайнятся (префикса NEXT_PUBLIC_ нет; build-аргументом НЕ передаются).
+#     OPERATOR_PASSWORD закрывает прокси-ручки /api/backend/** и /api/ai/** сессией
+#     оператора (вход — POST /api/auth/login, httpOnly cookie nav_operator_session).
 #
 # Запуск: docker compose up -d --build
 # Проверка: docker compose ps && curl -fsS http://127.0.0.1:8000/healthz
@@ -72,6 +74,12 @@ services:
       # заголовок X-API-Key для Server Components и Route Handlers (/api/**);
       # в браузерный бандл ключ не попадает.
       API_ACCESS_KEY: ${API_ACCESS_KEY:-}
+      # Пароль оператора дашборда: закрывает серверные прокси-ручки Next.js
+      # (/api/backend/**, /api/ai/**), которые подставляют API_ACCESS_KEY.
+      # Вход — POST /api/auth/login → httpOnly cookie сессии (HMAC-SHA256).
+      # На VPS обязательно заменить дефолт из .env.example (docs/RUNBOOK.md §2);
+      # пустое значение = fail-closed (прокси отвечает 401 на любой запрос).
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
     ports:
       - "127.0.0.1:3000:3000"
     security_opt:

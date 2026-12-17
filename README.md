@@ -22,7 +22,7 @@
   - Настроена выделенная роль `navigator_worker` по принципу наименьших привилегий (`002_tighten_worker_grants.sql`) и политики **Row-Level Security (RLS)** — воркер имеет доступ строго к активным почтовым ящикам (`is_active = TRUE`), а критические таблицы защищены от удаления. Все политики проверены серией из 27 негативных SQL-тестов (`ERROR 42501`).
 - **REST API и TDD-покрытие (`docs/api_spec.md`, `api/main.py`, `tests/test_api_tdd.py`):**
   - Реализованы эндпоинты сводки дашборда (`/api/v1/dashboard/summary`), синхронизации и чтения папок IMAP (`/api/v1/mail/folders` — подтянуты реальные 19 папок ящика `oshkines@mail.ru`), CRUD для вакансий и билетов РЖД, а также настроен CORS.
-  - Написан и пройден набор из **60 автотестов** на `pytest` + `httpx.AsyncClient` (`exit code 0`): 33 TDD-сценария (`tests/test_api_tdd.py`) + 27 тестов слепых зон (`tests/test_blind_spots.py`); ещё 4 golden e2e-сценария — `tests/e2e/test_golden.py` (см. `golden/scenarios.md`).
+  - Написан и пройден набор из **70 автотестов** на `pytest` + `httpx.AsyncClient` (`exit code 0`): 35 TDD-сценариев (`tests/test_api_tdd.py`) + 35 тестов слепых зон (`tests/test_blind_spots.py`); ещё 4 golden e2e-сценария — `tests/e2e/test_golden.py` (см. `golden/scenarios.md`).
 - **AI-классификатор с контролем стоимости и ошибок (`POST /api/v1/ai/classify-preview`):**
   - Интеграция с LLM (DeepSeek) через строгую **Pydantic-схему (Structured Output)** с лимитом `max_tokens` из таблицы `ai_instructions`, жёстким таймаутом (15 с), экспоненциальным `retry` (до 3 попыток) и автоматическим переключением на `fallback`-модель при сбоях.
 - **Живая интеграция с фронтендом (`web/lib/api/`):**
@@ -129,8 +129,8 @@ Set-Location ..
 # 1. Запуск API (порт 8000, Swagger UI: http://127.0.0.1:8000/docs)
 .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 
-# 2. TDD-набор + слепые зоны: 60 тестов, БД и LLM подменены фейками (без сети и токенов)
-.\.venv\Scripts\python.exe -m pytest            # 60 passed
+# 2. TDD-набор + слепые зоны: 70 тестов, БД и LLM подменены фейками (без сети и токенов)
+.\.venv\Scripts\python.exe -m pytest            # 70 passed
 ```
 
 | Метод | Путь | Назначение |
@@ -172,10 +172,11 @@ Set-Location ..
 | Слой | Что сделано | Факт проверки |
 |---|---|---|
 | Линтер + SAST | `ruff` с правилами `E, F, I, S, BLE` (`pyproject.toml`): `S` — flake8-bandit (SAST), `BLE` — blind-except | `ruff check api/ agents/ tests/` → `All checks passed!`, exit 0 |
-| Автотесты | **60 автотестов** в `pytest -q`: 33 TDD-сценария (`tests/test_api_tdd.py`) + 27 тестов слепых зон (`tests/test_blind_spots.py`) | `pytest -q` → **60 passed**, exit 0 |
+| Автотесты | **70 автотестов** в `pytest -q`: 35 TDD-сценариев (`tests/test_api_tdd.py`) + 35 тестов слепых зон (`tests/test_blind_spots.py`) | `pytest -q` → **70 passed**, exit 0 |
 | Golden E2E | 4 сценария (`golden/scenarios.md` → `tests/e2e/test_golden.py`, маркер `e2e`): дашборд `/`, `/email`, AI-классификация, XSS-пейлоад и 375px | `pytest tests/e2e/test_golden.py -m e2e -v` (нужен поднятый стенд) |
 | Health-пробы | `GET /healthz` (liveness, БД не трогает) → `200 {"status":"ok"}`; `GET /readyz` (`SELECT 1`) → `200`, при отказе БД — `503 db_unavailable` | `test_healthz_*`, `test_readyz_*` (`tests/test_blind_spots.py`) |
 | Защита API | Опциональный `X-API-Key` (`API_ACCESS_KEY`, сравнение `hmac.compare_digest`): все `/api/v1/*` без ключа → `401 unauthorized`; `/healthz`, `/readyz` и CORS-preflight открыты | `test_api_key_guards_api_v1_but_not_health_probes` |
+| Защита прокси дашборда | Серверные Route Handlers Next.js (`/api/backend/**`, `/api/ai/**`) требуют сессию оператора: `POST /api/auth/login` по `OPERATOR_PASSWORD` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256), без неё `401` без обращения к FastAPI; лимитер 15 запросов/мин на IP для AI-классификации и синхронизации папок (`429`), path traversal через `%2F` отклоняется | `web/lib/auth/session.ts`, `web/lib/api/server-proxy.ts`, e2e `tests/e2e/test_golden.py` |
 | Security-заголовки | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` на всех ответах; при `ENV_MODE=production` отключены `/docs`, `/redoc`, `/openapi.json` | `test_security_headers_present_on_every_response` |
 
 ### 🔒 Security-аудит
@@ -196,7 +197,7 @@ Set-Location ..
 
 - **`Dockerfile.api`** — `python:3.12-slim`, запуск от non-root пользователя `appuser`, `HEALTHCHECK` на `/healthz`.
 - **`web/Dockerfile`** — multi-stage (`node:20-alpine`, standalone-вывод Next.js), запуск от non-root пользователя `nextjs`.
-- **`docker-compose.yml`** — сервисы `api` (`127.0.0.1:8000`) и `web` (`127.0.0.1:3000`), `restart: unless-stopped`, `no-new-privileges: true`, `cap_drop: ALL`; `env_file: .env` подключён только к `api`, секреты не вшиваются в образы.
+- **`docker-compose.yml`** — сервисы `api` (`127.0.0.1:8000`) и `web` (`127.0.0.1:3000`), `restart: unless-stopped`, `no-new-privileges: true`, `cap_drop: ALL`; `env_file: .env` подключён только к `api`, секреты не вшиваются в образы; `web` получает в рантайме только `API_ACCESS_KEY` и `OPERATOR_PASSWORD` (дефолт `dev-operator-password` из `.env.example` на VPS обязателен к замене — `docs/RUNBOOK.md` §2).
 - **Эксплуатационный ранбук — [`docs/RUNBOOK.md`](docs/RUNBOOK.md):** подготовка VPS, `.env` и секреты, сборка и запуск, reverse-proxy Caddy/Nginx с HTTPS и HSTS/CSP, смоук-проверки после релиза, rolling update, быстрый откат, диагностика.
 
 ### ⚙️ CI/CD (`.github/workflows/ci.yml`)
@@ -213,9 +214,7 @@ Set-Location ..
 
 ### 📈 Зелёный пайплайн и прод-стенд
 
-![CI Pipeline Green](docs/screenshots/ci-pipeline-green.png)
-
-*GitHub Actions: оба гейта (backend + frontend) зелёные на PR — скриншот добавляется после первого прогона пайплайна.*
+*GitHub Actions: оба гейта (backend + frontend) зелёные на PR — скриншот `docs/screenshots/ci-pipeline-green.png` добавляется после первого прогона пайплайна (файл ещё не закоммичен).*
 
 - **Продакшн-стенд:** _ссылка добавляется после деплоя по `docs/RUNBOOK.md`_ — `https://dashboard.example.com` (дашборд) · `https://api.example.com/healthz` (проба API).
 - **Текущий демо-стенд:** [http://82.148.236.43:3000](http://82.148.236.43:3000).

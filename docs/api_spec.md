@@ -54,6 +54,7 @@ API_CORS_ORIGINS=https://dashboard.example.com
 | `LLM_MODEL` / `LLM_FALLBACK_MODEL` | Дефолтные модели, если строки в `ai_instructions` нет | нет |
 | `ENV_MODE` | `development` (по умолчанию) или `production`: в production отключены `/docs`, `/redoc`, `/openapi.json` | нет |
 | `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; пусто — открытый режим | нет |
+| `OPERATOR_PASSWORD` | Пароль оператора дашборда (только `web`): закрывает серверные прокси-ручки Next.js (`/api/backend/**`, `/api/ai/**`) сессией `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256); в `.env.example` дефолт `dev-operator-password` — на VPS обязательна замена; пусто — fail-closed (`401`) | да на VPS |
 
 Секреты в логи не попадают: DSN печатается в маскированном виде (`mask_dsn`), ключи — никогда.
 
@@ -89,6 +90,7 @@ API_CORS_ORIGINS=https://dashboard.example.com
 
 | HTTP | `code` | Причина |
 |---|---|---|
+| 401 | `unauthorized` | Задана `API_ACCESS_KEY`, а заголовок `X-API-Key` отсутствует/не совпал (ответ с `WWW-Authenticate: ApiKey`) |
 | 404 | `not_found` | Строки с таким `id` нет (или её скрывает RLS) |
 | 422 | — (FastAPI default) | Нарушение Pydantic-схемы: `[{"loc": [...], "msg": ..., "type": ...}]` |
 | 502 | `llm_unavailable` | Основная и резервная модели не ответили (таймаут/5xx/битый JSON) |
@@ -721,7 +723,9 @@ POST /api/v1/ai/classify-preview
 
 | Метод | Путь | Успех | Ошибки |
 |---|---|---|---|
-| GET | `/api/v1/health` | 200 | — |
+| GET | `/healthz` | 200 | — (вне `/api/v1`, без API-ключа; БД не трогает) |
+| GET | `/readyz` | 200 | 503 (`db_unavailable`, если `SELECT 1` не прошёл) |
+| GET | `/api/v1/health` | 200 | 401 (если задан `API_ACCESS_KEY`) |
 | GET | `/api/v1/dashboard/summary` | 200 | 503 |
 | GET | `/api/v1/mail/folders` | 200 | 503 |
 | PATCH | `/api/v1/mail/folders/{id}` | 200 | 404, 422, 503 |
@@ -734,6 +738,10 @@ POST /api/v1/ai/classify-preview
 | GET | `/api/v1/rzhd/tickets` | 200 | 422, 503 |
 | POST | `/api/v1/rzhd/tickets` | 201/200 | 422, 503 |
 | POST | `/api/v1/ai/classify-preview` | 200 | 422, 502, 503 |
+
+Ко всем ручкам `/api/v1/*` добавляются: `401 unauthorized`, если задана `API_ACCESS_KEY`
+и заголовок `X-API-Key` отсутствует/не совпал (§2.2), и `500 internal_error` в едином
+конверте при непредвиденной ошибке (детали — только в логе `api`).
 
 ## 5. AI-фича: `POST /api/v1/ai/classify-preview`
 
@@ -837,35 +845,81 @@ RLS сам отфильтрует выключенные). Аккаунтов н
 | 7 | `test_patch_mail_folder` | PATCH меняет `scan_mode`/`is_selectable` |
 | 8 | `test_patch_mail_folder_not_found` | `404 not_found` |
 | 9 | `test_patch_mail_folder_validation` | `scan_mode="everything"` → `422` |
-| 10 | `test_list_vacancies_filters` | фильтры `work_format`/`is_ignored` доходят до шлюза |
-| 11 | `test_list_vacancies_invalid_work_format` | `422` |
-| 12 | `test_create_vacancy` | `201`, тело с `work_format="remote"` |
-| 13 | `test_create_vacancy_validation` | нет `title` → `422`; `salary_max < salary_min` → `422` |
-| 14 | `test_patch_vacancy_ignore_office` | `is_ignored=true` + `work_format="office"` |
-| 15 | `test_patch_vacancy_not_found` | `404` |
-| 16 | `test_delete_vacancy_soft_hide` | `200`, `is_ignored=true`, физического DELETE нет |
-| 17 | `test_list_rzhd_tickets` | `only_available` фильтр, сортировка из шлюза |
-| 18 | `test_create_rzhd_ticket` | `201` |
-| 19 | `test_create_rzhd_ticket_validation` | `car_type="wagon"` → `422`, окно дат → `422` |
-| 20 | `test_ai_classify_preview_email` | Structured Output, сохранение в `emails` |
-| 21 | `test_ai_classify_preview_spam_valuable` | запись в `valuable_spam`, письмо → `deleted` |
-| 22 | `test_ai_classify_preview_retry_on_invalid_json` | 1-й ответ битый → 2-й валиден, `attempts=2` |
-| 23 | `test_ai_classify_preview_fallback_model` | таймаут основной → резервная модель, `fallback_used=true` |
-| 24 | `test_ai_classify_preview_all_models_fail` | `502 llm_unavailable` |
-| 25 | `test_ai_classify_preview_db_unavailable` | `503 db_unavailable` |
-| 26 | `test_ai_classify_preview_budget_from_db` | `max_tokens` из `ai_instructions` уходит в LLM |
-| 27 | `test_ai_classify_preview_persist_false` | `persisted` пуст, запись не выполняется |
-| 28 | `test_ai_classify_preview_hard_timeout` | `asyncio.wait_for` режет зависший ответ, включается резервная модель |
-| 29 | `test_ai_classify_preview_vacancy` | `kind="vacancy"` → запись в `vacancies` с `work_format` |
-| 30 | `test_ai_classify_preview_validation` | пустой `text`, вакансия без названия, `extra` поле → `422` |
-| 31 | `test_openapi_contains_all_endpoints` | `/openapi.json` содержит все 8 путей (11 операций) |
+| 10 | `test_list_emails_feed` | лента писем: `folder_name` из JOIN, фильтры `category`/`status`/`folder_id` |
+| 11 | `test_list_emails_db_unavailable` | `503` + `detail.code="db_unavailable"` |
+| 12 | `test_list_vacancies_filters` | фильтры `work_format`/`is_ignored` доходят до шлюза |
+| 13 | `test_list_vacancies_invalid_work_format` | `422` |
+| 14 | `test_create_vacancy` | `201`, тело с `work_format="remote"` |
+| 15 | `test_create_vacancy_validation` | нет `title` → `422`; `salary_max < salary_min` → `422` |
+| 16 | `test_patch_vacancy_ignore_office` | `is_ignored=true` + `work_format="office"` |
+| 17 | `test_patch_vacancy_not_found` | `404` |
+| 18 | `test_delete_vacancy_soft_hide` | `200`, `is_ignored=true`, физического DELETE нет |
+| 19 | `test_list_rzhd_tickets` | `only_available` фильтр, сортировка из шлюза |
+| 20 | `test_create_rzhd_ticket` | `201` |
+| 21 | `test_create_rzhd_ticket_validation` | `car_type="wagon"` → `422`, окно дат → `422` |
+| 22 | `test_ai_classify_preview_email` | Structured Output, сохранение в `emails` |
+| 23 | `test_ai_classify_preview_spam_valuable` | запись в `valuable_spam`, письмо → `deleted` |
+| 24 | `test_ai_classify_preview_retry_on_invalid_json` | 1-й ответ битый → 2-й валиден, `attempts=2` |
+| 25 | `test_ai_classify_preview_fallback_model` | таймаут основной → резервная модель, `fallback_used=true` |
+| 26 | `test_ai_classify_preview_all_models_fail` | `502 llm_unavailable` |
+| 27 | `test_ai_classify_preview_db_unavailable` | `503 db_unavailable` |
+| 28 | `test_ai_classify_preview_budget_from_db` | `max_tokens` из `ai_instructions` уходит в LLM |
+| 29 | `test_ai_classify_preview_prompt_from_db` | промпт из `ai_instructions.prompt` уходит в system-message LLM |
+| 30 | `test_ai_classify_preview_prompt_default_fallback` | строки `classifier` нет → дефолтный промпт, запрос не падает |
+| 31 | `test_ai_classify_preview_persist_false` | `persisted` пуст, запись не выполняется |
+| 32 | `test_ai_classify_preview_hard_timeout` | `asyncio.wait_for` режет зависший ответ, включается резервная модель |
+| 33 | `test_ai_classify_preview_vacancy` | `kind="vacancy"` → запись в `vacancies` с `work_format` |
+| 34 | `test_ai_classify_preview_validation` | пустой `text`, вакансия без названия, `extra` поле → `422` |
+| 35 | `test_openapi_contains_all_endpoints` | `/openapi.json` содержит все пути `/api/v1/*` |
 
-Факт прогона: `31 passed`, exit code `0` (см. `pytest.ini`, запуск `python -m pytest`).
+Тесты «слепых зон» (`tests/test_blind_spots.py`, 35 тестов) дополняют контракт границами,
+error paths и безопасностью:
+
+| # | Тест | Что фиксирует контракт |
+|---|---|---|
+| 1 | `test_blank_strings_are_rejected_with_422` | пробельные строки → `422`, а не мусор в БД |
+| 2 | `test_max_length_boundaries_return_422_not_500` | превышение лимитов длины → `422` |
+| 3 | `test_limit_and_offset_boundaries` | `limit`/`offset` вне диапазона → `422` |
+| 4 | `test_database_outage_returns_503_envelope_without_stacktrace` | сбой БД → `503 db_unavailable` без DSN/стектрейса |
+| 5 | `test_missing_database_pool_degrades_gracefully` | пул не создан → `503` в конверте |
+| 6 | `test_broken_asyncpg_pool_is_translated_to_503` | `ConnectionRefusedError` от `asyncpg` → `503` |
+| 7 | `test_missing_llm_client_returns_502` | LLM не настроена → `502 llm_unavailable` |
+| 8 | `test_unknown_ids_return_404_not_found` | несуществующие `folder_id`/`vacancy_id` → `404` |
+| 9 | `test_invalid_enum_values_return_422` | значения enum вне перечня → `422` |
+| 10 | `test_malformed_json_and_wrong_types_return_422` | битый JSON и неверные типы → `422` |
+| 11 | `test_xss_payload_in_vacancy_fields_is_stored_as_data` | HTML в полях вакансии хранится как данные |
+| 12 | `test_xss_payload_in_email_subject_reaches_llm_and_db_as_text` | HTML в теме письма — только текст |
+| 13 | `test_dangerous_url_schemes_are_rejected_or_neutralized` | `javascript:`/`data:` отбрасываются |
+| 14 | `test_html_in_path_is_not_reflected` | HTML в пути не эхо-ится в ответе |
+| 15 | `test_concurrent_status_patches_are_consistent` | параллельные `PATCH` согласованы |
+| 16 | `test_concurrent_identical_creates_are_idempotent` | параллельные `POST` без дублей |
+| 17 | `test_concurrent_folder_updates_and_reads_do_not_crash` | гонка чтения/записи папок без 500 |
+| 18 | `test_healthz_liveness_does_not_touch_database` | `/healthz` → `200`, БД не трогает |
+| 19 | `test_readyz_runs_select_1_and_reports_ready` | `/readyz` → `200` после `SELECT 1` |
+| 20 | `test_readyz_returns_503_when_database_is_unavailable` | `/readyz` при упавшей БД → `503 db_unavailable` |
+| 21 | `test_readyz_with_broken_asyncpg_pool_returns_503` | сломанный пул → `503` |
+| 22 | `test_security_headers_present_on_every_response` | `nosniff`, `DENY`, `no-referrer` на всех ответах |
+| 23 | `test_swagger_enabled_in_development_and_disabled_in_production` | `ENV_MODE=production` → `/docs` = 404 |
+| 24 | `test_openapi_mode_does_not_expose_health_probes` | `/healthz`, `/readyz` вне OpenAPI |
+| 25 | `test_api_key_is_optional_without_env_variable` | без `API_ACCESS_KEY` — открытый режим |
+| 26 | `test_api_key_guards_api_v1_but_not_health_probes` | с ключом: `/api/v1/*` → `401 unauthorized`, пробы и preflight открыты |
+| 27 | `test_api_key_protects_legacy_health_route_under_api_v1` | `/api/v1/health` тоже под ключом |
+| 28 | `test_sync_folders_ok_returns_counters_and_db_snapshot` | `POST /mail/sync-folders` → счётчики + снимок папок |
+| 29 | `test_sync_folders_partial_error_and_timeout_statuses` | `partial`/`error`/таймаут в `FolderSyncResult` |
+| 30 | `test_sync_folders_missing_worker_script_does_not_leak_paths` | в `detail` нет путей ФС |
+| 31 | `test_folder_sync_detail_hides_worker_stderr_and_tracebacks` | санитайзер `detail` скрывает stderr/стектрейс |
+| 32 | `test_sync_folders_database_unavailable_returns_503` | синхронизация без БД → `503` |
+| 33 | `test_unhandled_exception_returns_500_envelope_without_details` | необработанная ошибка → `500 internal_error` без деталей |
+| 34 | `test_llm_unavailable_error_does_not_leak_provider_details` | `502 llm_unavailable` без текста ошибки провайдера |
+| 35 | `test_llm_unavailable_log_masks_secrets` | лог `[api] LLM недоступна` маскирует `sk-…`, `Bearer …`, `token=…`, `api_key=…` (`capsys`) |
+
+Факт прогона: `70 passed` (35 TDD + 35 слепых зон), exit code `0` (см. `pytest.ini`, запуск
+`python -m pytest`).
 
 Запуск:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_api_tdd.py -v
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 Критерий приёмки этапа: `exit code 0`, 100% passed.
@@ -905,6 +959,21 @@ export async function getDashboardSummary(signal?: AbortSignal) {
   (AI-классификация) и `web/app/api/backend/[...path]/route.ts` (остальные вызовы
   `/api/v1/*`) — которые проксируют запрос в FastAPI и подставляют `X-API-Key`
   на сервере.
+* Серверный прокси закрыт сессией оператора (`web/lib/auth/session.ts`):
+  `POST /api/auth/login` с `{ "password": "<OPERATOR_PASSWORD>" }` выставляет
+  `httpOnly` cookie `nav_operator_session` (HMAC-SHA256, `sameSite=lax`); без неё
+  прокси отвечает `401 {"detail":{"code":"unauthorized","message":...}}` без
+  обращения к FastAPI. Пустой `OPERATOR_PASSWORD` — fail-closed (`401`). В
+  non-production дополнительно принимается заголовок `X-Operator-Password`
+  (для e2e/CI). `POST /api/auth/logout` очищает cookie. При `401` в браузере
+  открывается модалка входа (`web/components/auth/OperatorLoginModal.tsx`).
+* `web/app/api/backend/[...path]/route.ts` пропускает только сегменты
+  `[A-Za-z0-9._-]` и итоговый путь `^/api/v1/<сегмент>(/<сегмент>)*$` (защита от
+  path traversal через `%2F`), иначе `400 invalid_request` / `404 not_found`.
+* In-memory rate limiter по IP в `web/lib/api/server-proxy.ts`: 15 запросов/мин на
+  `/api/ai/classify-preview` и `/api/backend/api/v1/mail/sync-folders` → при
+  превышении `429 {"detail":{"code":"rate_limited",...}}` + заголовок `Retry-After`;
+  отдельный лимит 10/мин на `POST /api/auth/login` (перебор пароля).
 * Типы генерируются из `http://127.0.0.1:8000/openapi.json` (`openapi-typescript`), ручное
   дублирование схем запрещено — единственный источник истины находится в `api/main.py`.
 * Баннер `PartialBanner`/`OfflineBanner` включается по `database.status` из `/health`.
@@ -913,8 +982,10 @@ export async function getDashboardSummary(signal?: AbortSignal) {
 
 ## 8. Ограничения и следующий шаг
 
-1. **Нет аутентификации** — MVP для локального стенда; перед публикацией нужен минимум
-   API-ключ в заголовке или mTLS на reverse-proxy.
+1. **Аутентификация MVP:** опциональный `X-API-Key` для `/api/v1/*` и сессия оператора
+   дашборда (`OPERATOR_PASSWORD` → `httpOnly` cookie `nav_operator_session`) на серверном
+   прокси Next.js. Для публичного контура дополнительно рекомендуется mTLS/SSO на
+   reverse-proxy и ограничение доступа к `api` по IP.
 2. **Мягкое удаление вакансий** вместо физического — следствие RLS/least privilege (§2.3, §4.8).
 3. **Квоты LLM** не считаются в деньгах: контролируются только `max_tokens`, таймаут и число попыток.
 4. **`ai_instructions` не кешируется** — сознательный выбор: правки лимитов применяются сразу.

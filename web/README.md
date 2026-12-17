@@ -29,8 +29,23 @@ npm run start:prod   # next start без фиксированного порта
 | `DASHBOARD_SOURCE` | `file-config` | ветка B: `http-api` |
 | `BUILD_STANDALONE` | не задана | `1` → `output: "standalone"` для Docker/TimeWeb |
 | `PORT` | `3000` | порт для `start:prod` (TimeWeb Cloud, Vercel — автоматически) |
+| `API_ACCESS_KEY` | не задана | серверный ключ `X-API-Key` для Server Components и Route Handlers (в браузерный бандл не попадает) |
+| `OPERATOR_PASSWORD` | не задана (fail-closed) | пароль оператора: закрывает прокси `/api/backend/**` и `/api/ai/**`; вход — `POST /api/auth/login` → `httpOnly` cookie `nav_operator_session` (HMAC-SHA256). Для локальной разработки — `dev-operator-password` (`.env.example`), на VPS обязательна замена (`docs/RUNBOOK.md` §2) |
 
-Секретов фронтенд не использует: `.env` для дашборда не нужен.
+Секреты фронтенд читает только на сервере (Route Handlers / Server Components):
+префикса `NEXT_PUBLIC_` у них нет, в браузерный бандл они не инлайнятся.
+
+## Авторизация оператора
+
+- `POST /api/auth/login` `{ "password": "…" }` → `200` + `Set-Cookie: nav_operator_session=…; HttpOnly; SameSite=Lax`
+  (неверный пароль — `401 unauthorized`, перебор ограничен 10 попытками в минуту → `429`).
+- `POST /api/auth/logout` → очищает cookie.
+- Без валидной cookie прокси отвечает `401` **без** обращения к FastAPI; в non-production
+  (`NODE_ENV !== "production"`) дополнительно принимается заголовок `X-Operator-Password`
+  (для e2e/CI).
+- UI: при `401` в браузере всплывает модалка `components/auth/OperatorLoginModal.tsx`.
+- Rate limiter (in-memory, по IP): 15 запросов/мин на `/api/ai/classify-preview` и
+  `/api/backend/api/v1/mail/sync-folders` → `429` + `Retry-After`.
 
 ## Деплой
 

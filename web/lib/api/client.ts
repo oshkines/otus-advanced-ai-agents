@@ -59,6 +59,13 @@ export const BACKEND_PROXY_PREFIX = "/api/backend";
 /** Текст статуса, который видят страницы при недоступном FastAPI. */
 export const API_OFFLINE_LABEL = "API offline / fallback";
 
+/**
+ * Событие `window` «прокси ответил 401»: слушает `OperatorLoginModal` из
+ * `web/components/auth/OperatorLoginModal.tsx` и показывает экран входа
+ * оператора (`POST /api/auth/login`). Route Handlers `/api/**` требуют сессию.
+ */
+export const OPERATOR_UNAUTHORIZED_EVENT = "nav:operator-unauthorized";
+
 /** Бюджет ожидания для Server Components: страница не должна ждать дольше. */
 export const DEFAULT_TIMEOUT_MS = 4000;
 
@@ -243,6 +250,10 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
     }
 
     if (!response.ok) {
+      if (response.status === 401 && typeof window !== "undefined") {
+        // Сессия оператора истекла или отсутствует: показать модалку входа.
+        window.dispatchEvent(new CustomEvent(OPERATOR_UNAUTHORIZED_EVENT));
+      }
       const envelope = readErrorEnvelope(payload, response.status);
       return {
         ok: false,

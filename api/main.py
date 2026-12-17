@@ -195,6 +195,26 @@ def mask_dsn(dsn: str) -> str:
     return f"{parts.hostname}{port}/{database}" if database else f"{parts.hostname}{port}"
 
 
+# Секреты в тексте исключений LLM-провайдера: ключи, Bearer-токены, query-параметры.
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[A-Za-z0-9_-]+"),
+    re.compile(r"(?i)Bearer\s+[^\s\"']+"),
+    re.compile(r"(?i)(?:token|api_key)=[^\s&\"']+"),
+)
+
+
+def mask_secrets(text: str) -> str:
+    """Маскирует секреты в тексте лога: ``sk-…``, ``Bearer …``, ``token=…``, ``api_key=…``.
+
+    Нужна для логов ошибок LLM-провайдера: сырой текст исключения остаётся в ``stdout``
+    сервера (клиенту уходит только ``502 llm_unavailable``), но ключи туда попадать не должны.
+    """
+    masked = text
+    for pattern in _SECRET_PATTERNS:
+        masked = pattern.sub("***", masked)
+    return masked
+
+
 def load_env_file(path: Path, *, override: bool = False) -> int:
     """Загружает ``.env`` через ``python-dotenv`` (fallback — ручной разбор).
 
@@ -2870,7 +2890,7 @@ async def _database_unavailable_handler(
 
 async def _llm_unavailable_handler(request: Request, exc: LlmUnavailable) -> JSONResponse:
     """502 ``llm_unavailable``: сырой текст ошибки провайдера остаётся в логе сервера."""
-    print(f"[api] LLM недоступна: {type(exc).__name__}: {exc}")
+    print(f"[api] LLM недоступна: {type(exc).__name__}: {mask_secrets(str(exc))}")
     return JSONResponse(
         status_code=http_status.HTTP_502_BAD_GATEWAY,
         content=_error_payload(
@@ -2884,7 +2904,7 @@ async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResp
     """500 ``internal_error``: детали — в логе сервера, наружу — только конверт."""
     print(
         f"[api] необработанная ошибка {request.method} {request.url.path}: "
-        f"{type(exc).__name__}: {exc}"
+        f"{type(exc).__name__}: {mask_secrets(str(exc))}"
     )
     return JSONResponse(
         status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
