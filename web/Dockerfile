@@ -25,11 +25,12 @@ COPY --from=deps /app/web/node_modules ./node_modules
 COPY web/ ./
 # Конфиг ядра лежит вне web/: кладём его на ../config относительно корня приложения.
 COPY config/orchestrator.json /app/config/orchestrator.json
-# NEXT_PUBLIC_* инлайнятся в бандл на этапе сборки — значения приходят build-аргументами.
+# NEXT_PUBLIC_API_URL инлайнится в бандл на этапе сборки (публичный адрес, не секрет).
+# API_ACCESS_KEY сюда НЕ передаётся: секрет приходит контейнеру в рантайме
+# (docker-compose.yml → environment) и читается только серверными Route Handlers,
+# поэтому в клиентский бандл и слои образа ключ не попадает.
 ARG NEXT_PUBLIC_API_URL=http://127.0.0.1:8000
-ARG NEXT_PUBLIC_API_KEY=
-ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
-    NEXT_PUBLIC_API_KEY=${NEXT_PUBLIC_API_KEY}
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 RUN npm run build
 
 FROM node:20-alpine AS runner

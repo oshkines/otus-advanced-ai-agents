@@ -52,13 +52,18 @@ nano .env
 | `DATABASE_URL` | `postgresql://navigator_worker:<pass>@<host>:5432/ai_dev_orchestrator` | роль `navigator_worker` + RLS |
 | `ENV_DEEPSEEK_API_KEY` | `sk-...` | ключ LLM для AI-фичи |
 | `API_ACCESS_KEY` | `openssl rand -hex 32` | включает защиту `X-API-Key` для `/api/v1/*`; пусто = открытый режим |
+| `API_CORS_ORIGINS` | `https://dashboard.example.com` | origin дашборда для CORS-preflight браузерных запросов (значение дополняет дефолтный список из `api/main.py`) |
 | `NEXT_PUBLIC_API_URL` | `https://api.example.com` | адрес API «снаружи» (инлайнится в сборку `web`) |
 | `ENV_MODE` | `production` | `services.api.environment` в compose всё равно форсирует `production` |
 
 `docker-compose.yml` читает `.env` двумя способами: `env_file` для `api`
-(секреты не вшиваются в образ) и подстановка `${API_ACCESS_KEY}` в build-аргумент
-`NEXT_PUBLIC_API_KEY` для `web` — ключ доступа к дашборду и к API всегда один.
-Сервис `web` намеренно **не** получает `.env`: фронтенду не нужны DSN и ключ LLM.
+(секреты не вшиваются в образ) и подстановка `${API_ACCESS_KEY}` в `environment`
+сервиса `web` — ключ доступа к дашборду и к API всегда один. Сервис `web`
+намеренно **не** получает `.env`: фронтенду не нужны DSN и ключ LLM, а
+`API_ACCESS_KEY` приходит в контейнер через `environment` (рантайм) и читается
+только серверными Route Handlers Next.js (`web/app/api/**`) и Server Components.
+Префикса `NEXT_PUBLIC_` у переменной нет, поэтому ключ **не** инлайнится в
+клиентский браузерный бандл и не передаётся build-аргументом Docker.
 
 ## 3. Сборка и запуск
 
@@ -141,6 +146,30 @@ sudo ln -s /etc/nginx/sites-available/ai-dev-orchestrator /etc/nginx/sites-enabl
 sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d dashboard.example.com -d api.example.com
 ```
+
+### CORS для браузерных запросов дашборда (обязательно)
+
+Интерактивные формы дашборда (`/email`, `/vacancies`, `/rzhd`) обращаются к API
+из браузера. Если origin дашборда не разрешён в CORS, браузер заблокирует
+preflight-запрос `OPTIONS` и формы получат сетевую ошибку. Поэтому в `.env` на
+VPS обязательно задайте публичный HTTPS-origin дашборда:
+
+```bash
+# .env (значение дополняет дефолтный список origin'ов из api/main.py)
+API_CORS_ORIGINS=https://dashboard.example.com
+```
+
+После правки `.env` перезапустите API: `docker compose up -d --force-recreate api`
+(переменная читается при старте). Проверка preflight:
+
+```bash
+curl -s -o /dev/null -w "preflight -> %{http_code}\n" -X OPTIONS \
+  -H "Origin: https://dashboard.example.com" \
+  -H "Access-Control-Request-Method: POST" \
+  http://127.0.0.1:8000/api/v1/ai/classify-preview
+```
+
+Ожидаемо: `200` и заголовок `Access-Control-Allow-Origin: https://dashboard.example.com`.
 
 ## 5. Смоук-проверка после релиза
 
@@ -241,7 +270,8 @@ docker compose ps
 | `web` unhealthy, страница 502 | `docker compose logs web` | проверить `ORCHESTRATOR_CONFIG_PATH` и наличие `/app/config/orchestrator.json` |
 | `api` unhealthy | `docker compose logs api` | искать стек при старте: битый `.env`, нет пакета, занят порт |
 | `/readyz` → 503 `db_unavailable` | `docker compose logs api` | проверить `DATABASE_URL`, доступность PostgreSQL и `pg_hba.conf` |
-| `/api/v1/*` → 401 | — | запрос без `X-API-Key`; сверить `API_ACCESS_KEY` в `.env` и `NEXT_PUBLIC_API_KEY` при сборке `web` |
+| `/api/v1/*` → 401 | — | запрос без `X-API-Key`; сверить `API_ACCESS_KEY` в `.env`: одно и то же значение получают `api` (`env_file`) и `web` (`environment`); ключ передаётся в рантайме, пересборка `web` не нужна |
+| Формы дашборда падают с сетевой ошибкой / preflight | `docker compose logs api` | добавить origin дашборда в `API_CORS_ORIGINS=https://dashboard.example.com` (`.env`) и пересоздать `api` (см. §4) |
 | Дашборд показывает «API offline» | `docker compose logs web` | `NEXT_PUBLIC_API_URL` должен быть публичным HTTPS-адресом API; пересобрать `web` |
 | 404 на `/docs` в production | — | ожидаемое поведение; для отладки временно переопределить `ENV_MODE=development` локально |
 

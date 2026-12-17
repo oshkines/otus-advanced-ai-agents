@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 TESTS_DIR: Path = Path(__file__).resolve().parent
@@ -932,6 +933,218 @@ def test_api_key_protects_legacy_health_route_under_api_v1() -> None:
         assert_json_error(without_key, 401)
         assert with_key.status_code == 200
         assert with_key.json()["status"] == "ok"
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 9. Синхронизация папок: POST /api/v1/mail/sync-folders.
+# ---------------------------------------------------------------------------
+def _sync_run(**overrides: Any) -> api.FolderSyncRun:
+    """Успешный итог запуска воркера с точечными переопределениями полей."""
+    values: dict[str, Any] = {
+        "exit_code": 0,
+        "folders_saved": 19,
+        "failures": 0,
+        "duration_ms": 42,
+        "detail": "SYNC-FOLDERS: ящиков=1, папок сохранено=19, ошибок=0",
+    }
+    values.update(overrides)
+    return api.FolderSyncRun(**values)
+
+
+def _patch_folder_sync(monkeypatch: pytest.MonkeyPatch, run: api.FolderSyncRun) -> None:
+    """Подменяет запуск подпроцесса `mail_worker.py --sync-folders` готовым итогом."""
+
+    async def _fake() -> api.FolderSyncRun:
+        return run
+
+    monkeypatch.setattr(api, "run_folder_sync", _fake)
+
+
+def test_sync_folders_ok_returns_counters_and_db_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Успешный запуск воркера → 200, счётчики и `folders_total` из PostgreSQL."""
+    _patch_folder_sync(monkeypatch, _sync_run())
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/mail/sync-folders")
+
+        assert response.status_code == 200, response.text[:300]
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["exit_code"] == 0
+        assert body["folders_saved"] == 19
+        assert body["failures"] == 0
+        assert body["duration_ms"] == 42
+        assert body["folders_total"] == 1, "folders_total берётся из снимка mail_folders"
+        assert body["detail"].startswith("SYNC-FOLDERS:")
+        assert gateway.called("list_folders"), "после синхронизации снимок перечитывается"
+
+    run(scenario)
+
+
+def test_sync_folders_partial_error_and_timeout_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`failures > 0` → `partial`; ненулевой код выхода и таймаут → `error`."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            _patch_folder_sync(monkeypatch, _sync_run(failures=2))
+            partial = await client.post(f"{API_PREFIX}/mail/sync-folders")
+            _patch_folder_sync(
+                monkeypatch,
+                _sync_run(
+                    exit_code=2,
+                    folders_saved=None,
+                    detail="ошибка синхронизации (код выхода 2)",
+                ),
+            )
+            failed = await client.post(f"{API_PREFIX}/mail/sync-folders")
+            _patch_folder_sync(
+                monkeypatch,
+                _sync_run(
+                    exit_code=-1,
+                    folders_saved=None,
+                    timed_out=True,
+                    detail="таймаут синхронизации (180 с)",
+                ),
+            )
+            timed_out = await client.post(f"{API_PREFIX}/mail/sync-folders")
+
+        assert partial.status_code == 200
+        assert partial.json()["status"] == "partial"
+        assert partial.json()["failures"] == 2
+        assert failed.status_code == 200
+        assert failed.json()["status"] == "error"
+        assert failed.json()["folders_saved"] is None
+        assert timed_out.status_code == 200
+        assert timed_out.json()["status"] == "error"
+        assert timed_out.json()["exit_code"] == -1
+
+    run(scenario)
+
+
+def test_sync_folders_missing_worker_script_does_not_leak_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Скрипт воркера не найден: в `detail` нет внутреннего пути файловой системы."""
+    secret_dir = "/opt/ai-dev-orchestrator/agents"
+    monkeypatch.setattr(api, "FOLDER_SYNC_SCRIPT", Path(secret_dir) / "mail_worker.py")
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/mail/sync-folders")
+
+        assert response.status_code == 200, response.text[:300]
+        body = response.json()
+        assert body["status"] == "error"
+        assert body["detail"] == "скрипт синхронизации не найден"
+        assert "mail_worker.py" not in response.text
+        assert secret_dir not in response.text
+        assert "Traceback" not in response.text
+
+    run(scenario)
+
+
+def test_folder_sync_detail_hides_worker_stderr_and_tracebacks() -> None:
+    """Санитайзер `detail`: стектрейс и пути ФС из stderr воркера не попадают в ответ."""
+    raw_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "/opt/ai-dev-orchestrator/agents/mail_worker.py", line 42, in main\n'
+        "RuntimeError: IMAP login failed for secret-user@mail.ru\n"
+    )
+    assert api._folder_sync_detail(raw_stderr, 1) == "ошибка синхронизации (код выхода 1)"
+    summary = "SYNC-FOLDERS: ящиков=1, папок сохранено=19, ошибок=0"
+    assert api._folder_sync_detail(f"лог воркера\n{summary}\n", 0) == summary
+    assert api._folder_sync_detail("", 0) is None
+
+
+def test_sync_folders_database_unavailable_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Синхронизация при упавшей БД: снимок папок прочитать нечем → 503 `db_unavailable`."""
+    _patch_folder_sync(monkeypatch, _sync_run())
+
+    async def scenario() -> None:
+        app = build_app(gateway=FakeGateway(down=True))
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/mail/sync-folders")
+
+        assert_json_error(response, 503)
+        assert error_code(response) == "db_unavailable"
+
+    run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# 10. Внутренние ошибки: 500 `internal_error` в едином конверте без утечек.
+# ---------------------------------------------------------------------------
+class ExplodingGateway(FakeGateway):
+    """Шлюз с необработанной ошибкой (не `DatabaseUnavailable`) — сценарий 500."""
+
+    async def list_folders(
+        self,
+        *,
+        account_id: int | None = None,
+        scan_mode: str | None = None,
+        is_selectable: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        raise RuntimeError(f"boom: {PROJECT_ROOT}/secret/internal/path.py")
+
+
+def test_unhandled_exception_returns_500_envelope_without_details() -> None:
+    """Необработанное исключение → 500 `internal_error` без пути ФС и текста ошибки."""
+
+    async def scenario() -> None:
+        app = build_app(gateway=ExplodingGateway())
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.get(f"{API_PREFIX}/mail/folders")
+
+        assert_json_error(response, 500)
+        assert error_code(response) == "internal_error"
+        detail = response.json()["detail"]
+        assert set(detail) == {"code", "message"}
+        assert "boom" not in response.text
+        assert "path.py" not in response.text
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["referrer-policy"] == "no-referrer"
+
+    run(scenario)
+
+
+def test_llm_unavailable_error_does_not_leak_provider_details() -> None:
+    """502 `llm_unavailable`: сырой текст исключения провайдера в ответ не попадает."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        secret = RuntimeError("provider says: token=sk-live-123 is invalid")
+        llm = FakeLlm(
+            responses={
+                "deepseek-chat": [secret, secret, secret],
+                "deepseek-reasoner": [secret, secret, secret],
+            }
+        )
+        app = build_app(gateway=gateway, llm=llm)
+        async with client_for(app) as client:
+            response = await client.post(f"{API_PREFIX}/ai/classify-preview", json=EMAIL_PAYLOAD)
+
+        assert_json_error(response, 502)
+        assert error_code(response) == "llm_unavailable"
+        assert "sk-live-123" not in response.text
+        assert "RuntimeError" not in response.text
+        assert "deepseek-chat#1" not in response.text
 
     run(scenario)
 

@@ -15,10 +15,12 @@ export interface MailFoldersSyncButtonProps {
 /**
  * Компактная кнопка «Обновить папки» на `/email`.
  *
- * Вызывает `POST /api/v1/mail/sync-folders`: бэкенд запускает штатный режим
- * `mail_worker.py --sync-folders` (IMAP LIST → UPSERT в `mail_folders`) и
- * возвращает счётчики. После ответа `router.refresh()` перерисовывает Server
- * Components — список папок и счётчики приходят уже из новой записи в БД.
+ * Вызывает `POST /api/v1/mail/sync-folders` (из браузера — через Route Handler
+ * `/api/backend/api/v1/mail/sync-folders`, который подставляет серверный
+ * `API_ACCESS_KEY`): бэкенд запускает штатный режим `mail_worker.py --sync-folders`
+ * (IMAP LIST → UPSERT в `mail_folders`) и возвращает счётчики. После ответа
+ * `router.refresh()` перерисовывает Server Components — список папок и счётчики
+ * приходят уже из новой записи в БД.
  */
 export function MailFoldersSyncButton({
   className,

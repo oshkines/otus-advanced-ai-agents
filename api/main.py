@@ -15,7 +15,8 @@
   :class:`DatabaseUnavailable` → HTTP 503 ``db_unavailable``.
 * **AI-каскад** — :func:`classify_with_cascade`: строгий Pydantic Structured Output,
   таймаут 15 с на запрос, 3 попытки на модель, резервная модель после основных.
-  Бюджет токенов берётся из ``ai_instructions`` (кап 1024).
+  Активный системный промпт, модель и бюджет токенов берутся из ``ai_instructions``
+  (кап 1024); без строки в БД действует :data:`DEFAULT_CLASSIFIER_PROMPT`.
 * **Маршруты** — :func:`create_app`: CORS для ``http://localhost:3000`` и IP стенда,
   единый конверт ошибок ``{"detail": {"code", "message"}}``.
 * **Эксплуатация (Production-контур)** — пробы ``GET /healthz`` (живость процесса,
@@ -1270,7 +1271,7 @@ FROM rzhd_tickets
 """
 
 SQL_AI_INSTRUCTION: str = """
-SELECT model, fallback_model, max_tokens, temperature
+SELECT prompt, model, fallback_model, max_tokens, temperature
 FROM ai_instructions
 WHERE scope = 'global' AND scope_key = $1
 ORDER BY priority
@@ -2377,6 +2378,7 @@ FOLDER_SYNC_CONFIG: Path = PROJECT_ROOT / "config" / "orchestrator.json"
 FOLDER_SYNC_TIMEOUT_SEC: float = 180.0
 FOLDER_SYNC_SUMMARY_RE = re.compile(r"папок сохранено=(\d+),\s*ошибок=(\d+)")
 FOLDER_SYNC_DETAIL_CHARS: int = 300
+FOLDER_SYNC_SUMMARY_LINE_RE = re.compile(r"SYNC-FOLDERS:[^\r\n]*")
 
 
 @dataclass(slots=True)
@@ -2391,12 +2393,18 @@ class FolderSyncRun:
     timed_out: bool = False
 
 
-def _tail_line(output: str) -> str | None:
-    """Последняя непустая строка лога (в ``detail`` не тащим весь вывод)."""
-    for line in reversed(output.splitlines()):
-        text = line.strip()
-        if text:
-            return text[:FOLDER_SYNC_DETAIL_CHARS]
+def _folder_sync_detail(output: str, exit_code: int) -> str | None:
+    """Безопасная причина для ``detail``: без путей ФС и сырых текстов ошибок.
+
+    ``stderr`` воркера может содержать внутренние пути и стектрейсы, а клиенту
+    API достаточно счётчиков: берём только строку-сводку ``SYNC-FOLDERS: ...``
+    либо код выхода процесса.
+    """
+    match = FOLDER_SYNC_SUMMARY_LINE_RE.search(output)
+    if match is not None:
+        return match.group(0).strip()[:FOLDER_SYNC_DETAIL_CHARS]
+    if exit_code != 0:
+        return f"ошибка синхронизации (код выхода {exit_code})"
     return None
 
 
@@ -2432,7 +2440,7 @@ async def run_folder_sync(
             folders_saved=None,
             failures=0,
             duration_ms=0,
-            detail=f"скрипт не найден: {FOLDER_SYNC_SCRIPT}",
+            detail="скрипт синхронизации не найден",
         )
 
     process = await asyncio.create_subprocess_exec(
@@ -2473,8 +2481,8 @@ async def run_folder_sync(
         detail: str | None = f"таймаут синхронизации ({timeout_sec:g} с)"
         exit_code = -1
     else:
-        detail = _tail_line(output)
         exit_code = int(process.returncode or 0)
+        detail = _folder_sync_detail(output, exit_code)
 
     return FolderSyncRun(
         exit_code=exit_code,
@@ -2861,9 +2869,28 @@ async def _database_unavailable_handler(
 
 
 async def _llm_unavailable_handler(request: Request, exc: LlmUnavailable) -> JSONResponse:
-    """502 ``llm_unavailable``: провайдер и промпты в ответ не попадают."""
-    return JSONResponse(status_code=http_status.HTTP_502_BAD_GATEWAY,
-                        content=_error_payload("llm_unavailable", str(exc)))
+    """502 ``llm_unavailable``: сырой текст ошибки провайдера остаётся в логе сервера."""
+    print(f"[api] LLM недоступна: {type(exc).__name__}: {exc}")
+    return JSONResponse(
+        status_code=http_status.HTTP_502_BAD_GATEWAY,
+        content=_error_payload(
+            "llm_unavailable",
+            "LLM недоступна: модели не вернули валидный ответ",
+        ),
+    )
+
+
+async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """500 ``internal_error``: детали — в логе сервера, наружу — только конверт."""
+    print(
+        f"[api] необработанная ошибка {request.method} {request.url.path}: "
+        f"{type(exc).__name__}: {exc}"
+    )
+    return JSONResponse(
+        status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=_error_payload("internal_error", "внутренняя ошибка сервера"),
+        headers=dict(SECURITY_HEADERS),
+    )
 
 
 async def _startup(app: FastAPI, settings: ApiSettings) -> None:
@@ -3017,6 +3044,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     )
     app.add_exception_handler(DatabaseUnavailable, _database_unavailable_handler)
     app.add_exception_handler(LlmUnavailable, _llm_unavailable_handler)
+    app.add_exception_handler(Exception, _unhandled_error_handler)
     app.include_router(router)
     app.include_router(system_router)
     return app

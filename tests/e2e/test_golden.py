@@ -42,7 +42,9 @@ AI_CATEGORIES: frozenset[str] = frozenset(
     {"WHITELIST", "CRITICAL", "VACANCY", "SPAM_VALUABLE", "SPAM"}
 )
 SCAN_MODES: tuple[str, ...] = ("full", "headers", "skip")
-AI_ENDPOINT_PATTERN: str = "**/api/v1/ai/classify-preview"
+# Форма /email ходит в Route Handler Next.js (`/api/ai/classify-preview`), который
+# проксирует вызов в FastAPI (`/api/v1/ai/classify-preview`) — перехватываем оба.
+AI_ENDPOINT_PATTERN: re.Pattern[str] = re.compile(r"/api/(?:v1/)?ai/classify-preview$")
 
 # Враждебные данные для G4: HTML-теги и JS в полях ответа AI-эндпоинта.
 XSS_SUMMARY: str = "<script>alert('xss')</script> и <img src=x onerror=alert(1)>"
@@ -344,7 +346,7 @@ def test_g3_ai_classification_verdict(
 # G4. Защищённая вёрстка (HTML как текст) и отсутствие скролла на 375px.
 # ---------------------------------------------------------------------------
 def _mock_ai_response(page: Page) -> None:
-    """Подменяет ответ ``POST /api/v1/ai/classify-preview`` враждебными данными."""
+    """Подменяет ответ ``POST /api/ai/classify-preview`` (и прямой ``/api/v1``) враждебными данными."""
 
     def _handle(route: Route, request: Request) -> None:
         cors = {

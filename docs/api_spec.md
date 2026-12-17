@@ -34,6 +34,13 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 а не заменяет его. Разрешены методы `GET, POST, PATCH, DELETE, OPTIONS`, заголовки — любые,
 `max_age=600`. Preflight `OPTIONS` обрабатывается middleware, авторизации в MVP нет.
 
+В продакшн-деплое (см. `docs/RUNBOOK.md` §2, §4) обязательно указывается публичный
+origin дашборда, иначе браузер заблокирует preflight интерактивных форм:
+
+```text
+API_CORS_ORIGINS=https://dashboard.example.com
+```
+
 ### 1.2. Конфигурация (`.env`)
 
 | Переменная | Назначение | Обязательна |
@@ -46,7 +53,7 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 | `LLM_BASE_URL` | Переопределение base URL провайдера | нет |
 | `LLM_MODEL` / `LLM_FALLBACK_MODEL` | Дефолтные модели, если строки в `ai_instructions` нет | нет |
 | `ENV_MODE` | `development` (по умолчанию) или `production`: в production отключены `/docs`, `/redoc`, `/openapi.json` | нет |
-| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; пусто — открытый режим | нет |
+| `API_ACCESS_KEY` | Общий ключ доступа к `/api/v1/*` в заголовке `X-API-Key`; его же читает сервер Next.js (`web/lib/api/client.ts`, Route Handlers) — в браузерный бандл ключ не инлайнится; пусто — открытый режим | нет |
 
 Секреты в логи не попадают: DSN печатается в маскированном виде (`mask_dsn`), ключи — никогда.
 
@@ -90,6 +97,11 @@ API_CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://82.148.236.4
 
 `422` оставлен в «родном» формате FastAPI: его генерирует валидатор до входа в обработчик,
 и переупаковка сломала бы машинную обработку на фронтенде.
+
+Текст `message` не раскрывает внутренних подробностей: внутренние пути файловой
+системы, DSN и сырые тексты исключений LLM-провайдера остаются в логе сервера
+(`stdout`), а клиент получает только код и короткое описание. Любая необработанная
+ошибка обработчика оборачивается в `500 internal_error` тем же конвертом.
 
 ### 2.3. RLS и least privilege (влияет на контракт)
 
@@ -701,6 +713,10 @@ POST /api/v1/ai/classify-preview
 | 200 | Процесс завершён (успех или `status = "error"` с причиной в `detail`) |
 | 503 | `db_unavailable` — пул не создан, снимок папок прочитать нечем |
 
+`detail` содержит только строку-сводку воркера (`SYNC-FOLDERS: ...`) либо код
+выхода процесса: внутренние пути файловой системы, `stderr` целиком и сырые
+тексты исключений в ответ не попадают (они остаются в логах `api`).
+
 ### 4.14. Сводная таблица
 
 | Метод | Путь | Успех | Ошибки |
@@ -857,16 +873,38 @@ RLS сам отфильтрует выключенные). Аккаунтов н
 ## 7. Подключение фронтенда
 
 ```ts
-// web/lib/api/client.ts (пример; базовый URL — из переменной окружения Next.js)
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
+// web/lib/api/client.ts: базовый адрес API публичный (NEXT_PUBLIC_API_URL),
+// ключ доступа — серверная переменная API_ACCESS_KEY (без префикса NEXT_PUBLIC_).
+export function getApiBaseUrl(): string {
+  const raw = (process.env.NEXT_PUBLIC_API_URL ?? "").trim();
+  return (raw.length > 0 ? raw : "http://127.0.0.1:8000").replace(/\/+$/, "");
+}
+
+export function getApiAccessKey(): string {
+  // В браузерном бандле Next.js подставляет сюда пустую строку: ключ не утекает в UI.
+  return (process.env.API_ACCESS_KEY ?? "").trim();
+}
 
 export async function getDashboardSummary(signal?: AbortSignal) {
-  const response = await fetch(`${API_BASE}/api/v1/dashboard/summary`, { signal });
+  const key = getApiAccessKey();
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/dashboard/summary`, {
+    signal,
+    cache: "no-store",
+    headers: key.length === 0 ? {} : { "X-API-Key": key },
+  });
   if (!response.ok) throw new Error(`summary: HTTP ${response.status}`);
   return response.json();
 }
 ```
 
+* Ключ `API_ACCESS_KEY` — только серверная переменная Next.js: префикса `NEXT_PUBLIC_`
+  у неё нет, поэтому ключ не инлайнится в клиентский бандл. Server Components
+  обращаются к FastAPI напрямую, с заголовком `X-API-Key`.
+* Браузерные интерактивные формы (`/email`, `/vacancies`, `/rzhd`) ключа не знают:
+  они вызывают Route Handlers Next.js — `web/app/api/ai/classify-preview/route.ts`
+  (AI-классификация) и `web/app/api/backend/[...path]/route.ts` (остальные вызовы
+  `/api/v1/*`) — которые проксируют запрос в FastAPI и подставляют `X-API-Key`
+  на сервере.
 * Типы генерируются из `http://127.0.0.1:8000/openapi.json` (`openapi-typescript`), ручное
   дублирование схем запрещено — единственный источник истины находится в `api/main.py`.
 * Баннер `PartialBanner`/`OfflineBanner` включается по `database.status` из `/health`.
