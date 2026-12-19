@@ -159,6 +159,97 @@ Set-Location ..
 | Фон не спорит с текстом (design.md §1 «сдержанная атмосфера») | «Горизонт событий»: ядро орбиты вне кадра, дуга собрана в центре верхней панели и гаснет к краям окна (`web/components/layout/AuroraBackdrop.tsx`, mask-градиент `galaxy-edge-fade`) |
 | `prefers-reduced-motion` | Отключение анимаций сияния в `web/app/globals.css` |
 
+## 🤖 Мульти-агентная разработка (DevOps-команда из AI)
+
+Задача «мульти-аккаунтная поддержка трёх почтовых ящиков» (`CONTRACT.md`) выполнена не одним
+агентом, а **командой из четырёх ролей**: Оркестратор + три специалиста. Каждая роль работает
+в своей зоне, пишет свой handoff-отчёт, а независимое ревью идёт в **чистом контексте** —
+без истории автора изменения.
+
+### 🧭 Схема команды и изоляция
+
+| Роль | Инструкция роли | Зона записи | Где работает |
+|---|---|---|---|
+| **Оркестратор** | [`.clinerules/agents/orchestrator.md`](.clinerules/agents/orchestrator.md) | `CONTRACT.md`, `PLAN.md`, `STATE.md`, `.clinerules/**`, `.github/**`, `pytest.ini`, `README.md` | основной репозиторий, ветка `feat/multi-mailbox-integration` |
+| **Backend** | [`.clinerules/agents/backend.md`](.clinerules/agents/backend.md) | `api/`, `agents/`, `db/`, `config/`, `docs/api_spec.md`, `docs/handoff/SUMMARY-backend.md` | worktree `..\wt-backend`, ветка `feat/multi-mailbox-backend` |
+| **Frontend** | [`.clinerules/agents/frontend.md`](.clinerules/agents/frontend.md) | `web/**` (включая `web/tests/**`, `web/lib/api/*`), `docs/handoff/SUMMARY-frontend.md` | worktree `..\wt-ui`, ветка `feat/multi-mailbox-ui` |
+| **QA / Review** | [`.clinerules/agents/qa-review.md`](.clinerules/agents/qa-review.md) | `tests/**` (кроме `tests/e2e/**`), `docs/handoff/SUMMARY-qa-review.md` | интеграционная ветка, режим «только чтение» для продакшн-кода |
+
+- **Изоляция через `git worktree`:** ветки живут в отдельных копиях рядом с репозиторием
+  (`git worktree list` → основной репозиторий, `wt-backend`, `wt-ui`), поэтому `ruff`, `pytest`,
+  `node --test` и `next build` не подхватывают чужие файлы; правило «один worktree = одна
+  ветка = один пишущий агент на файл» исключает конфликты до момента слияния.
+- **Правила безопасности** — [`.clinerules/security.md`](.clinerules/security.md): секреты
+  только именами переменных (значения — исключительно из `.env`), запрет деструктивных команд
+  (`git push --force`, `rm -rf`, `DROP TABLE`, обход `X-API-Key`…), матрица прав по ролям (§5),
+  запрет headless-Chrome/Playwright-артефактов в этой команде агентов.
+- **Kill Switch** — файл `.agent-stop` в корне репозитория (в `.gitignore`, в коммиты не
+  попадает): любая роль и фоновый цикл проверяют его **перед каждой итерацией**
+  (`Test-Path -LiteralPath .agent-stop`); файл найден → немедленная остановка, причина
+  фиксируется в `STATE.md` → «Журнал Kill Switch», продолжение — только по явной команде
+  владельца.
+
+```powershell
+# Создание изолированных рабочих копий под две параллельные задачи (PLAN.md §1)
+git worktree add ..\wt-backend feat/multi-mailbox-backend
+git worktree add ..\wt-ui      feat/multi-mailbox-ui
+git worktree list
+
+# Аварийный стоп для любого агента и фонового цикла
+Set-Content -LiteralPath .agent-stop -Value "причина остановки"
+```
+
+### 📦 Handoff-артефакты и HITL-эскалация
+
+Команда общается не «в голове», а через файлы-артефакты — их читают следующие роли и
+ревьюер в чистом контексте:
+
+| Артефакт | Кто пишет | Что фиксирует |
+|---|---|---|
+| [`CONTRACT.md`](CONTRACT.md) | Оркестратор | контракт задач А (Backend) и Б (Frontend): DTO, эндпоинты, инварианты секретов/RLS, критерии приёмки, «Журнал решений» §7 (R-01…R-05) |
+| [`PLAN.md`](PLAN.md) | Оркестратор | как выполнять параллельно: `git worktree`, владельцы файлов (без пересечений), фазы, команды верификации, матрица эскалации |
+| [`docs/handoff/SUMMARY-backend.md`](docs/handoff/SUMMARY-backend.md) | Backend | ветка и SHA, изменённые файлы, команды и результаты, отклонения от контракта, риски для ревьюера |
+| [`docs/handoff/SUMMARY-frontend.md`](docs/handoff/SUMMARY-frontend.md) | Frontend | то же + деградация/доступность UI и список `data-testid` |
+| [`docs/handoff/SUMMARY-qa-review.md`](docs/handoff/SUMMARY-qa-review.md) | QA / Review | тесты по контракту, команды и результаты прогонов, находки (`severity` / `file:line` / `scenario` / `fix` / `rule`), **вердикт `APPROVE`** |
+
+**Пример HITL-эскалации (человек в контуре).** Backend-агенту понадобилась правка файла
+`tests/test_api_tdd.py` — это зона QA/Review (`.clinerules/security.md` §5), а не Backend.
+Агент **не стал** править тест сам: он описал необходимость Оркестратору, тот разрешил ровно
+**одну строку** (путь `/api/v1/mail/accounts` в множество `expected` теста
+`test_openapi_contains_all_endpoints`), факт и обоснование зафиксированы в
+`docs/handoff/SUMMARY-backend.md` («Отклонения», п. 6). QA/Review при ревью проверил
+`git diff --numstat -- tests/test_api_tdd.py` → `1 0` и подтвердил, что других изменений в
+своей зоне Backend не вносил. Тот же паттерн сработал для legacy-скрипта
+`tests/mail_worker_test.py` (проверка `config: one config provider`): находка пришла от
+Backend, а исправил её владелец файла — QA/Review (302 из 302 проверок зелёные).
+
+### 🌙 Фоновый автономный workflow
+
+| Компонент | Что делает |
+|---|---|
+| [`.github/workflows/nightly-guard.yml`](.github/workflows/nightly-guard.yml) | ночной страж: `cron: '0 2 * * *'` + ручной `workflow_dispatch`, права токена `contents: read`. Шаги: **Kill Switch** (`.agent-stop` найден → проверки пропущены, причина в `GITHUB_STEP_SUMMARY` и в артефакте `nightly-report`), drift-проверка «ручки FastAPI ↔ `docs/api_spec.md` / `CONTRACT.md`», `ruff check api/ agents/ tests/`, `pytest -q -p no:cacheprovider`, `npm ci` + `node --test tests/*.test.mjs`; в отчёт добавляется готовый шаблон запуска фонового агента |
+| [`scripts/run_bg_goal.sh`](scripts/run_bg_goal.sh) | петля автономного агента: жёсткие лимиты из `.clinerules/security.md` §4 — `BG_MAX_ITERATIONS=15`, таймаут итерации `timeout 15m` (`BG_TIME_LIMIT`), бюджет `BG_TOKEN_BUDGET=400000`; проверка `.agent-stop` **до старта и между итерациями** (остановка с кодом `3`, причина дописывается в `STATE.md` → «Журнал Kill Switch»), исчерпан бюджет токенов → код `4` |
+
+```bash
+# Ночной страж локально: тот же контур, что в CI, но под присмотром лимитов петли
+export BG_MAX_ITERATIONS=15 BG_TIME_LIMIT=15m BG_TOKEN_BUDGET=400000
+scripts/run_bg_goal.sh "ночной страж: docs drift + здоровье" -- \
+  cline task "Проверь docs/api_spec.md и CONTRACT.md против кода, прогони ruff, pytest, node --test"
+```
+
+### ⚖️ Сравнительный замер «Один агент vs Команда» (время и токены)
+
+| Метрика | Один агент (последовательно в одном окне) | Команда (2 изолированных `worktree` + чистое QA/Review) |
+|---|---|---|
+| **Настенное время** | ~55–65 мин — оценка на основе базового прохода (сначала `agents/mail_worker.py` + `api/main.py`, затем `web/**`, затем тесты) | **33 мин** (`10:59` → `11:32`): Backend и Frontend стартуют одновременно в разных `git worktree` |
+| **Контекст** | растёт линейно и уже к моменту `api/main.py` превышает 128k токенов → нужен ручной `/smol`, риск деградации внимания на стыке Python/FastAPI и Next.js/TS | у каждого специалиста свой контекст и свой стек: Backend — `331.3k`, Frontend — `161.5k`, QA/Review — чистый контекст без истории исполнителей |
+| **Ревью** | тот же агент, что писал код, — глаз «замылен», находки уровня контракта и границ ролей не ловятся | QA/Review читает только диф и репозиторий (`git diff master..HEAD`): 6 находок с `severity`/`file:line`/`scenario`, вердикт `APPROVE` |
+| **Результат** | код и тесты в одной ветке, конфликтов нет, но и параллелизма нет | **87 тестов `pytest`** (Backend, +14 по контракту), **20 тестов `node --test`** (Frontend), `ruff` exit 0, `npm run build` — `Compiled successfully` |
+
+Вывод: изоляция через `git worktree` + контракт в файле (`CONTRACT.md`) дают выигрыш по
+настенному времени почти в два раза и снимают главный риск «длинного» агента — деградацию
+качества при смешивании двух стеков в одном контексте.
+
 ## 📚 Материалы предыдущих модулей курса
 
 - **Модуль 1 (выбор стека):** IDE-агент VS Code + Cline, основная модель DeepSeek (cloud), локальный DeepSeek-R1 (14b) через Ollama как резерв; MCP-сервер `context7` для актуализации документации (`cline_mcp_settings.json`), архитектурные ограничения — в `CLAUDE.md`.
