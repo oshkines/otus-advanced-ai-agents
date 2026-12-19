@@ -170,6 +170,17 @@ class AiProviderHealth(BaseModel):
 ### 3.2. Дашборд
 
 ```python
+class MailAccountSummary(BaseModel):
+    account_id: int
+    account_email: str
+    folders_synced: int = 0
+    folders_watched: int = 0               # is_selectable = TRUE
+    folders_skipped: int = 0               # флаг NAV_SCAN:SKIP
+    emails_total: int = 0
+    emails_new: int = 0                    # status = "new"
+    emails_classified: int = 0             # status = "classified"
+    last_sync_at: datetime | None = None
+
 class MailSummary(BaseModel):
     accounts: int
     folders_synced: int
@@ -179,6 +190,7 @@ class MailSummary(BaseModel):
     emails_new: int                        # status = "new"
     emails_classified: int                 # status = "classified"
     last_sync_at: datetime | None
+    by_account: list[MailAccountSummary] = []   # аддитивно (R-02): разбивка по ящикам, ORDER BY account_id
 
 class TagCount(BaseModel):
     tag: str
@@ -245,6 +257,7 @@ class MailFolder(BaseModel):
     unread_count: int
     message_count: int
     last_synced_at: datetime
+    account_email: str | None = None         # аддитивно (R-02): адрес ящика из JOIN mail_accounts
 
 class MailFolderPatch(BaseModel):                  # extra="forbid"
     is_selectable: bool | None = None
@@ -456,12 +469,42 @@ class EmailItem(BaseModel):
     error_text: str | None
     processed_at: datetime | None
     created_at: datetime
+    account_email: str | None = None         # аддитивно (R-02): адрес ящика из LEFT JOIN mail_accounts
 
 class EmailList(BaseModel):
     items: list[EmailItem]
     total: int                               # сколько пришло в ответе
     limit: int
 ```
+
+### 3.8. Почтовые ящики
+
+```python
+class MailAccountItem(BaseModel):
+    id: int
+    email: str                               # всегда lower-case, как в mail_accounts
+    label: str
+    imap_host: str
+    imap_port: int
+    is_active: bool
+    last_sync_at: datetime | None = None
+    last_error: str | None = None            # обрезан до 500 символов, без секретов
+    folders_synced: int = 0                  # count(mail_folders) по аккаунту
+    password_env_key: str                    # ИМЯ переменной окружения, не значение (R-01)
+    username_env_key: str | None = None      # ИМЯ переменной окружения или null
+    has_credentials: bool = False            # оба значения непустые в окружении процесса API (R-05)
+
+class MailAccountList(BaseModel):
+    items: list[MailAccountItem]
+    total: int
+```
+
+Пароль в БД не хранится: `mail_accounts.env_password_key` содержит только имя переменной
+окружения, а значение читает процесс воркера. API возвращает это имя в поле `password_env_key`
+(соответствие формулировке задачи, см. `CONTRACT.md` §7, R-01) и **никогда** не возвращает
+и не логирует значение переменной: `has_credentials` вычисляется на сервере по
+`os.environ.get(...)` внутри процесса API (R-05).
+
 ## 4. Эндпоинты
 
 ### 4.1. `GET /api/v1/health`
@@ -489,8 +532,19 @@ class EmailList(BaseModel):
 {
   "generated_at": "2026-11-23T10:15:03.412+00:00",
   "database": {"status": "ok", "latency_ms": 12, "pool_size": 1, "pool_free": 1, "target": "82.148.236.43:5432/ai_dev_navigator"},
-  "mail": {"accounts": 1, "folders_synced": 19, "folders_watched": 19, "folders_skipped": 0,
-           "emails_total": 0, "emails_new": 0, "emails_classified": 0, "last_sync_at": null},
+  "mail": {"accounts": 3, "folders_synced": 26, "folders_watched": 26, "folders_skipped": 0,
+           "emails_total": 3, "emails_new": 1, "emails_classified": 2, "last_sync_at": "2026-12-19T08:05:00+00:00",
+           "by_account": [
+             {"account_id": 1, "account_email": "oshkines@mail.ru", "folders_synced": 19,
+              "folders_watched": 19, "folders_skipped": 0, "emails_total": 2, "emails_new": 1,
+              "emails_classified": 1, "last_sync_at": "2026-12-19T08:00:00+00:00"},
+             {"account_id": 2, "account_email": "oshkines@yandex.ru", "folders_synced": 7,
+              "folders_watched": 7, "folders_skipped": 0, "emails_total": 1, "emails_new": 0,
+              "emails_classified": 1, "last_sync_at": "2026-12-19T08:05:00+00:00"},
+             {"account_id": 3, "account_email": "evgeniy.oshkin@gmail.com", "folders_synced": 0,
+              "folders_watched": 0, "folders_skipped": 0, "emails_total": 0, "emails_new": 0,
+              "emails_classified": 0, "last_sync_at": null}
+           ]},
   "valuable_spam": {"total": 0, "last_7_days": 0, "top_tags": [], "latest": []},
   "vacancies": {"total": 0, "active": 0, "ignored": 0,
                 "by_work_format": {"remote": 0, "hybrid": 0, "office": 0, "unknown": 0},
@@ -507,6 +561,12 @@ class EmailList(BaseModel):
 | 200 | Сводка собрана |
 | 503 | `db_unavailable` — пул не создан, БД не ответила или `asyncpg` бросил исключение |
 
+Поля `accounts`, `folders_*`, `emails_*`, `last_sync_at` считаются по **всем** активным ящикам
+(как раньше). Аддитивное поле `mail.by_account` (`CONTRACT.md` A-5, R-02) добавляет разбивку по
+ящикам: `ORDER BY account_id`, ящик без папок и писем присутствует с нулями; суммы по ящикам
+согласованы с общими счётчиками. Разбивка считается **одним** SQL-агрегатом (`GROUP BY
+account_id` по `mail_folders` и `emails`), без N+1-запросов.
+
 ### 4.3. `GET /api/v1/mail/folders`
 
 Снимок папок IMAP (`mail_folders`) с вычисленным `scan_mode`.
@@ -516,16 +576,21 @@ class EmailList(BaseModel):
 | `account_id` | int ≥ 1 | Фильтр по ящику |
 | `scan_mode` | `full\|headers\|skip` | Фильтр по вычисленному режиму |
 | `is_selectable` | bool | Только выбранные (`true`) или исключённые (`false`) папки |
+| `account_email` | str ≤ 254, `^[^@\s]+@[^@\s]+\.[^@\s]+$` | Фильтр по адресу ящика (нормализуется в lower-case), `a.email = lower($N)`; комбинируется с остальными по `AND` |
 
 ```json
 {"items": [{"id": 12, "account_id": 1, "name": "INBOX", "raw_name": "INBOX",
             "special_use": "\\Inbox",
             "is_selectable": true, "scan_mode": "full", "unread_count": 3,
-            "message_count": 1042, "last_synced_at": "2026-11-23T09:58:11+00:00"}],
+            "message_count": 1042, "last_synced_at": "2026-11-23T09:58:11+00:00",
+            "account_email": "oshkines@mail.ru"}],
  "total": 1}
 ```
 
-Ошибки: `503 db_unavailable`.
+`account_email` берётся из `LEFT JOIN mail_accounts a ON a.id = f.account_id` (`a.email`); поле
+аддитивное (R-02), при отсутствии данных — `null`. `total` равен числу элементов в ответе.
+
+Ошибки: `422` — невалидный `account_email`, `scan_mode` вне перечня; `503 db_unavailable`.
 
 ### 4.4. `PATCH /api/v1/mail/folders/{folder_id}`
 
@@ -539,7 +604,7 @@ PATCH /api/v1/mail/folders/12
 
 | Код | Когда |
 |---|---|
-| 200 | Обновлённая `MailFolder` |
+| 200 | Обновлённая `MailFolder` (включая `account_email` — тот же JOIN, что и в списке) |
 | 404 | `not_found` — папки нет (или она вне RLS-видимости) |
 | 422 | `scan_mode` вне перечня, пустое тело, лишние поля |
 
@@ -688,6 +753,7 @@ POST /api/v1/ai/classify-preview
 | `category` | `WHITELIST\|CRITICAL\|VACANCY\|SPAM_VALUABLE\|SPAM` | Категория ИИ |
 | `folder_id` | int ≥ 1 | Только письма указанной папки |
 | `status` | `new\|classified\|notified\|ignored\|deleted\|error` | Статус обработки |
+| `account_email` | str ≤ 254, `^[^@\s]+@[^@\s]+\.[^@\s]+$` | Фильтр по адресу ящика (нормализуется в lower-case), `a.email = lower($N)` |
 
 ```json
 {"items": [{"id": 55, "account_id": 1, "folder_id": 12, "folder_name": "INBOX",
@@ -699,11 +765,16 @@ POST /api/v1/ai/classify-preview
             "spam_tag": null, "spam_url": null, "status": "classified",
             "is_seen": false, "is_deleted": false, "ai_model": "deepseek-chat",
             "error_text": null, "processed_at": "2026-11-23T09:41:00+00:00",
-            "created_at": "2026-11-23T09:42:00+00:00"}],
+            "created_at": "2026-11-23T09:42:00+00:00", "account_email": "oshkines@mail.ru"}],
  "total": 1, "limit": 20}
 ```
 
-Ошибки: `422` — `category`/`status` вне перечня, `limit` вне 1..200; `503 db_unavailable`.
+`account_email` приходит из `LEFT JOIN mail_accounts a ON a.id = e.account_id` (`a.email`); поле
+аддитивное (R-02), при отсутствии данных — `null`. Фильтр `account_email` работает вместе с
+`limit`, `category`, `folder_id`, `status` (условия объединяются по `AND`).
+
+Ошибки: `422` — `category`/`status`/`account_email` вне контракта, `limit` вне 1..200;
+`503 db_unavailable`.
 
 ### 4.13. `POST /api/v1/mail/sync-folders`
 
@@ -734,7 +805,8 @@ POST /api/v1/ai/classify-preview
 | GET | `/readyz` | 200 | 503 (`db_unavailable`, если `SELECT 1` не прошёл) |
 | GET | `/api/v1/health` | 200 | 401 (если задан `API_ACCESS_KEY` или `ENV_MODE=production` без валидного ключа — fail-closed) |
 | GET | `/api/v1/dashboard/summary` | 200 | 503 |
-| GET | `/api/v1/mail/folders` | 200 | 503 |
+| GET | `/api/v1/mail/accounts` | 200 | 422, 503 |
+| GET | `/api/v1/mail/folders` | 200 | 422, 503 |
 | PATCH | `/api/v1/mail/folders/{id}` | 200 | 404, 422, 503 |
 | GET | `/api/v1/emails` | 200 | 422, 503 |
 | POST | `/api/v1/mail/sync-folders` | 200 | 503 |
@@ -750,6 +822,41 @@ POST /api/v1/ai/classify-preview
 и заголовок `X-API-Key` отсутствует/не совпал (§2.2) либо если в `ENV_MODE=production`
 валидный ключ не задан (пусто/`CHANGE_ME` — fail-closed); и `500 internal_error` в едином
 конверте при непредвиденной ошибке (детали — только в логе `api`).
+
+### 4.15. `GET /api/v1/mail/accounts`
+
+Список почтовых ящиков (`mail_accounts`) для UI: три активных ящика одновременно, без секретов.
+
+| Query | Тип | Описание |
+|---|---|---|
+| `is_active` | bool | По умолчанию не задан → RLS-политика отдаёт только `is_active = TRUE` |
+| `account_email` | str ≤ 254, `^[^@\s]+@[^@\s]+\.[^@\s]+$` | Фильтр по адресу (`lower(a.email) = $N`), нормализуется в lower-case |
+
+```json
+{"items": [{"id": 1, "email": "oshkines@mail.ru", "label": "Main Mail.ru mailbox",
+            "imap_host": "imap.mail.ru", "imap_port": 993, "is_active": true,
+            "last_sync_at": "2026-12-19T08:00:00+00:00", "last_error": null,
+            "folders_synced": 19, "password_env_key": "ENV_MAIL_PRIMARY_PASSWORD",
+            "username_env_key": "ENV_MAIL_PRIMARY_USERNAME", "has_credentials": true}],
+ "total": 1}
+```
+
+| Код | Когда |
+|---|---|
+| 200 | Список ящиков (`ORDER BY id`), `total` = число элементов |
+| 401 | `unauthorized` — нет/неверный `X-API-Key` (§2.2) |
+| 422 | `account_email` не похож на адрес или длиннее 254 символов |
+| 503 | `db_unavailable` — пул не создан, БД не ответила или `asyncpg` бросил исключение |
+
+Гарантии секретов (`CONTRACT.md` §2.1, R-05):
+
+* `password_env_key` / `username_env_key` — **имена** переменных окружения (R-01); значения
+  переменных не возвращаются, не логируются и не попадают в UI;
+* `has_credentials` вычисляется на сервере: пароль задан и (если ключ логина указан) логин задан
+  непустым значением; пустое значение и плейсхолдер `CHANGE_ME` считаются «не задано»;
+* `last_error` обрезается до 500 символов и очищается от паролей DSN/токенов;
+* SQL: `SELECT ... FROM mail_accounts a` + `LEFT JOIN`-подсчёт `count(mail_folders)` по ящику;
+  фильтры — только параметрами `$N`.
 
 ## 5. AI-фича: `POST /api/v1/ai/classify-preview`
 
@@ -923,9 +1030,24 @@ error paths и безопасностью:
 | 36 | `test_change_me_placeholder_secret_is_treated_as_unset` | плейсхолдер `CHANGE_ME` в `API_ACCESS_KEY`/ключе LLM считается незаданным |
 | 37 | `test_production_without_valid_api_key_is_fail_closed` | `ENV_MODE=production` + `CHANGE_ME`/пусто → `/api/v1/*` = `401`, пробы `/healthz`/`/readyz` = `200` |
 | 38 | `test_startup_log_masks_secrets_in_exception_text` | `_startup` маскирует `sk-…`/`Bearer …` в тексте исключения (`mask_secrets`) |
+| 39 | `test_mail_accounts_returns_three_mailboxes_without_secrets` | `GET /mail/accounts`: 3 ящика, `password_env_key` — имя переменной, значений паролей в теле нет |
+| 40 | `test_mail_accounts_has_credentials_false_without_env` | `has_credentials=false`, если переменная не задана или равна `CHANGE_ME` |
+| 41 | `test_mail_accounts_db_unavailable_returns_503` | `/mail/accounts` при недоступной БД → `503 db_unavailable` в конверте |
+| 42 | `test_mail_folders_expose_and_filter_account_email` | `/mail/folders`: `account_email` в папке, фильтр по адресу, AND с `account_id`, мусор → `422`, тот же адрес в ответе `PATCH` |
+| 43 | `test_emails_expose_and_filter_account_email` | `/emails?account_email=` фильтрует ленту, `account_email` в элементе, мусор → `422` |
+| 44 | `test_dashboard_summary_has_by_account_breakdown` | `mail.by_account` из 3 элементов, старые поля на месте, суммы согласованы |
+| 45 | `test_dashboard_by_account_is_single_sql_aggregate` | разбивка по ящикам — один SQL-агрегат (`GROUP BY account_id`), без N+1 |
+| 46 | `test_mail_account_sql_exposes_env_key_names_not_passwords` | в выборке ящиков только имена переменных, колонок с паролем нет |
+| 47 | `test_list_mail_accounts_sql_is_parameterized` | фильтры ящиков уходят параметрами `$N`, ввод не подставляется в SQL |
+| 48 | `test_mail_account_password_is_read_only_from_env` | `MailAccount.password` из `os.environ`, пароля нет в `repr`/`str`, пусто/`CHANGE_ME` → `has_credentials=False` |
+| 49 | `test_worker_skips_mailbox_without_credentials_and_keeps_others` | воркер пропускает ящик без пароля (`masked_account` + имя переменной), остальные работают |
+| 50 | `test_folder_sync_walks_every_account_and_touches_each` | `--sync-folders` обходит все ящики, `SYNC-FOLDERS: ящиков=3, …`, `touch_account` по каждому |
+| 51 | `test_touch_account_sanitizes_error_text` | `last_error` без пароля DSN/токена, обрезка до 500 символов |
+| 52 | `test_run_worker_isolates_crashed_mailbox` | падение одного ящика не отменяет остальные (`gather(return_exceptions=True)`) |
 
 Факт прогона: `73 passed` (35 TDD + 38 слепых зон), exit code `0` (см. `pytest.ini`, запуск
-`python -m pytest`).
+`python -m pytest`). После задачи А (`CONTRACT.md` §3) добавлено 14 тестов слепых зон —
+итого `87` (35 TDD + 52 слепых зон).
 
 Запуск:
 

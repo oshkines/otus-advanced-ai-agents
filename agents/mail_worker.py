@@ -7,11 +7,16 @@
 
 * ``mail_accounts`` в PostgreSQL - единственный источник истины. Воркер читает
   список активных ящиков через ``asyncpg``; RLS-политика
-  ``mail_accounts_worker_select_active`` сама отдаёт только ``is_active = TRUE``
-  (например ``oshkines@mail.ru``), поэтому в SQL нет ``WHERE is_active``;
+  ``mail_accounts_worker_select_active`` сама отдаёт только ``is_active = TRUE``,
+  поэтому в SQL нет ``WHERE is_active``. Все активные ящики (например
+  ``oshkines@mail.ru``, ``oshkines@yandex.ru``, ``evgeniy.oshkin@gmail.com``)
+  обслуживаются параллельно: по корутине на ящик через ``asyncio.gather``;
 * пароль в таблице не хранится: там лежит имя переменной окружения
   (``env_password_key = 'ENV_MAIL_PRIMARY_PASSWORD'``), а значение читается
-  через ``os.environ.get()``;
+  через ``os.environ.get()`` (``env_secret``); логин - по ``username_env_key``,
+  иначе сам адрес ящика. Пустое значение и плейсхолдер ``CHANGE_ME`` считаются
+  незаданными: такой ящик пропускается с диагностикой (``masked_account`` +
+  имя переменной), остальные продолжают работу;
 * ``--no-db`` оставляет legacy-режим: ящики берутся из
   ``workers.mail_worker.providers`` без обращения к PostgreSQL.
 
@@ -271,6 +276,18 @@ HTML_SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1>", re.DOTALL | re.IGNOREC
 INLINE_SPACES_RE = re.compile(r"[ \t\u00a0]+")
 MANY_NEWLINES_RE = re.compile(r"\n{3,}")
 ENV_NAME_RE = re.compile(r"^ENV_[A-Z0-9_]+$")
+# Плейсхолдеры из ``.env.example``: значение считается незаданным (fail-closed).
+ENV_PLACEHOLDERS: frozenset[str] = frozenset({"CHANGE_ME"})
+# Секреты в текстах исключений (``last_error``, логи): DSN с паролем, ключи, Bearer,
+# query-параметры. Значения маскируются до записи в БД и вывода в ``stderr``.
+DSN_CREDENTIALS_RE = re.compile(r"(?i)\b(postgres(?:ql)?://)([^\s/@:]+):[^\s/@]*@")
+SECRET_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[A-Za-z0-9_-]+"),
+    re.compile(r"(?i)Bearer\s+[^\s\"']+"),
+    re.compile(r"(?i)(?:token|password|api_key|pwd)=[^\s&\"']+"),
+)
+# Длина текста ошибки ящика в ``mail_accounts.last_error`` (совпадает с API-DTO).
+MAX_ACCOUNT_ERROR_CHARS: int = 500
 # Ответ модели иногда приходит в markdown-обёртке: ```json ... ```.
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 # Строка ответа IMAP LIST: (\HasNoChildren) "/" "INBOX"
@@ -614,23 +631,35 @@ class MailAccount:
     @property
     def username(self) -> str:
         """Логин: значение ENV-переменной, иначе сам адрес ящика."""
-        if self.username_env_key:
-            value = os.environ.get(self.username_env_key, "").strip()
-            if value:
-                return value
-        return self.email
+        return env_secret(self.username_env_key) or self.email
 
     @property
     def password(self) -> str:
-        """Пароль читается **только** из окружения по имени переменной."""
-        if not self.env_password_key:
-            return ""
-        return os.environ.get(self.env_password_key, "").strip()
+        """Пароль читается **только** из окружения по имени переменной.
+
+        Пустое значение и плейсхолдер ``CHANGE_ME`` считаются незаданными, поэтому
+        ящик с недозаполненным ``.env`` пропускается, а не логинится вслепую.
+        """
+        return env_secret(self.env_password_key)
 
     @property
     def has_credentials(self) -> bool:
-        """``True``, если логин и пароль нашлись в окружении."""
-        return bool(self.username) and bool(self.password)
+        """``True``, если в окружении заданы пароль и (когда ключ указан) логин."""
+        if not self.password:
+            return False
+        if self.username_env_key.strip():
+            return bool(env_secret(self.username_env_key))
+        return True
+
+    @property
+    def missing_credential_vars(self) -> tuple[str, ...]:
+        """Имена незаданных переменных окружения ящика (без значений)."""
+        names: list[str] = []
+        if not self.password:
+            names.append(self.env_password_key or "env_password_key")
+        if self.username_env_key.strip() and not env_secret(self.username_env_key):
+            names.append(self.username_env_key)
+        return tuple(names)
 
     @property
     def masked_account(self) -> str:
@@ -780,6 +809,38 @@ def mask_dsn(dsn: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def env_secret(name: str | None) -> str:
+    """Значение секрета из окружения по **имени** переменной.
+
+    Пустая строка и плейсхолдер ``CHANGE_ME`` (``.env.example``) означают
+    «переменная не задана»: ящик с таким паролем пропускается, а не логинится
+    с фиктивным значением. Само значение никогда не логируется.
+    """
+    key = (name or "").strip()
+    if not key:
+        return ""
+    value = os.environ.get(key, "").strip()
+    return "" if value.upper() in ENV_PLACEHOLDERS else value
+
+
+def missing_env_names(*names: str | None) -> tuple[str, ...]:
+    """Имена незаданных переменных окружения (для диагностики, без значений)."""
+    return tuple(name.strip() for name in names if (name or "").strip() and not env_secret(name))
+
+
+def sanitize_error_text(message: str, limit: int = MAX_ACCOUNT_ERROR_CHARS) -> str:
+    """Текст ошибки без паролей DSN/токенов — безопасен для ``last_error`` и логов.
+
+    ``mail_accounts.last_error`` читает API и отдаёт в UI, поэтому туда не должны
+    попадать ни строка подключения с паролем, ни ключи провайдеров.
+    """
+    text = DSN_CREDENTIALS_RE.sub(r"\1\2:***@", message or "")
+    for pattern in SECRET_TEXT_PATTERNS:
+        text = pattern.sub("***", text)
+    cleaned = text.strip()
+    return cleaned[:limit] if limit > 0 else cleaned
+
+
 def load_env_file(path: Path | None = None, *, override: bool = False) -> int:
     """Загружает ``.env`` в ``os.environ`` (по умолчанию не перетирает окружение).
 
@@ -845,10 +906,15 @@ def resolve_env_value(value: str | None, *, field_name: str, required: bool = Fa
             raise ConfigError(f"{field_name}: value is empty")
         return ""
     if ENV_NAME_RE.match(text):
-        resolved = os.environ.get(text, "").strip()
+        resolved = env_secret(text)
         if not resolved and required:
             raise ConfigError(f"{field_name}: environment variable {text} is not set")
         return resolved
+    if text.upper() in ENV_PLACEHOLDERS:
+        # Литеральный CHANGE_ME в конфиге — не секрет, а незаполненный плейсхолдер.
+        if required:
+            raise ConfigError(f"{field_name}: placeholder {text} must be replaced")
+        return ""
     return text
 
 
@@ -2103,8 +2169,12 @@ class AsyncpgGateway:
         await self._pool.execute(SQL_MARK_EMAIL_DELETED, email_id)
 
     async def touch_account(self, account_id: int, *, error: str | None = None) -> None:
-        """Пишет ``last_sync_at`` и текст последней ошибки (обрезан до 500 символов)."""
-        message = (error or "").strip()[:500] or None
+        """Пишет ``last_sync_at`` и текст последней ошибки (``last_error``).
+
+        Текст обрезается до 500 символов и очищается от паролей DSN/токенов:
+        колонку читает API (``GET /api/v1/mail/accounts``) и показывает в UI.
+        """
+        message = sanitize_error_text(error or "", MAX_ACCOUNT_ERROR_CHARS) or None
         await self._pool.execute(SQL_TOUCH_ACCOUNT, account_id, message)
 
 
@@ -2941,9 +3011,15 @@ async def run_worker(
         )
         for provider in providers
     ]
-    log(f"СТАРТ: ящиков в работе={len(tasks)} ({', '.join(provider.id for provider in providers)})")
+    log(
+        f"СТАРТ: ящиков в работе={len(tasks)} "
+        f"({', '.join(provider.masked_account for provider in providers)})"
+    )
+    failures = 0
     try:
-        await asyncio.gather(*tasks)
+        # return_exceptions=True: падение или таймаут одного провайдера не отменяет
+        # остальные ящики (CONTRACT.md A-1.1) — ошибки разбираются по задачам ниже.
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         for task in tasks:
             if not task.done():
@@ -2952,8 +3028,15 @@ async def run_worker(
             await asyncio.gather(*tasks, return_exceptions=True)
         await notifier.close()
         await close_ai_client(ai_client)
+    for provider, result in zip(providers, results, strict=False):
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+            failures += 1
+            log(
+                f"[{provider.masked_account}] ящик остановлен с ошибкой: "
+                f"{type(result).__name__}: {sanitize_error_text(str(result), 200)}"
+            )
     log("ОСТАНОВКА: сессии закрыты, ресурсы освобождены")
-    return EXIT_OK
+    return EXIT_OK if failures == 0 else EXIT_RUNTIME_ERROR
 
 
 async def run_folder_sync(
@@ -2994,6 +3077,47 @@ async def run_folder_sync(
         f"ошибок={failures}"
     )
     return EXIT_OK
+
+
+async def resolve_dry_run_providers(
+    settings: Settings,
+    args: argparse.Namespace,
+) -> tuple[list[ProviderSettings], str]:
+    """Ящики для ``--dry-run``: ``mail_accounts`` (если БД настроена) или конфиг.
+
+    Сеть IMAP/LLM не используется: читается только ``mail_accounts`` под RLS, а
+    пароли подменяются признаком ``credentials=set|missing``. Короткий таймаут
+    подключения не даёт ``--dry-run`` «висеть» на недоступной PostgreSQL — при
+    любом сбое показывается конфигурация ``workers.mail_worker.providers``.
+
+    :returns: список ящиков и источник (``"database"`` или ``"config"``).
+    """
+    if settings.database.ready and not args.no_db:
+        pool: Any = None
+        try:
+            pool = await create_database_pool(
+                replace(
+                    settings.database,
+                    connect_timeout_sec=min(settings.database.connect_timeout_sec, 3.0),
+                )
+            )
+            accounts = await AsyncpgGateway(pool).fetch_active_accounts()
+        except Exception as exc:  # noqa: BLE001 - dry-run не должен падать из-за БД
+            log(
+                "DRY-RUN: mail_accounts недоступна "
+                f"({type(exc).__name__}: {sanitize_error_text(str(exc), 200)}); "
+                "показываю workers.mail_worker.providers"
+            )
+        else:
+            providers = build_account_providers(
+                accounts, settings.providers, only_accounts=args.account
+            )
+            if providers:
+                return providers, "database"
+            log("DRY-RUN: активных ящиков в mail_accounts нет - показываю конфиг")
+        finally:
+            await close_database_pool(pool)
+    return [provider for provider in settings.providers if provider.enabled], "config"
 
 
 def describe_settings(settings: Settings, providers: Sequence[ProviderSettings]) -> dict[str, Any]:
@@ -3125,19 +3249,14 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if args.dry_run:
-        providers = [
-            provider
-            for provider in settings.providers
-            if provider.enabled and provider.has_credentials
-        ]
+        providers, source = asyncio.run(resolve_dry_run_providers(settings, args))
         description = describe_settings(settings, providers)
-        description["source"] = (
-            "database" if settings.database.ready and not args.no_db else "config"
-        )
+        description["source"] = source
         emit({"worker": "mail_worker", "worker_id": WORKER_ID, "status": "dry_run", **description})
+        ready = sum(1 for provider in providers if provider.has_credentials)
         log(
-            f"DRY-RUN: источник ящиков={description['source']}, "
-            f"конфиг-ящиков к работе={len(providers)} из {len(settings.providers)}, "
+            f"DRY-RUN: источник ящиков={source}, ящиков={len(providers)} "
+            f"(с учётными данными={ready}), "
             f"ИИ={'готов' if settings.ai.ready else 'выключен'}, "
             f"PostgreSQL={'настроен' if settings.database.ready else 'не настроен'}, "
             f"ядро={settings.core.masked_endpoint}"
@@ -3150,9 +3269,11 @@ def run(args: argparse.Namespace) -> int:
         else:
             log(f"DRY-RUN: {settings.database.dsn_env} не задан - режим только по конфигу")
         for provider in providers:
+            credentials = "set" if provider.has_credentials else "missing"
             log(
-                f"DRY-RUN [{provider.id}] {provider.host}:{provider.port} "
-                f"ящик={provider.masked_account} white_list={len(provider.white_list)} адресов, "
+                f"DRY-RUN {provider.host}:{provider.port} "
+                f"ящик={provider.masked_account} credentials={credentials} "
+                f"white_list={len(provider.white_list)} адресов, "
                 f"доменов={len(provider.white_list_domains)}"
             )
         return EXIT_OK
@@ -3253,9 +3374,10 @@ async def resolve_providers(
         )
         for account in accounts:
             if not account.has_credentials:
+                missing = ", ".join(account.missing_credential_vars) or account.env_password_key
                 log(
-                    f"[{account.email}] пропуск: {account.env_password_key} "
-                    "не задан в окружении"
+                    f"[{account.masked_account}] пропуск: переменные окружения "
+                    f"{missing} не заданы (или равны CHANGE_ME)"
                 )
         providers = [p for p in providers if p.enabled and p.has_credentials]
         if not providers:
