@@ -162,6 +162,17 @@
       "args": ["--sync-folders"]
     },
     {
+      "id": "academic_calendar_watcher",
+      "script": "agents/academic_calendar_watcher.py",
+      "interpreter": "python",
+      "enabled": false,
+      "schedule": "0 6 * * *",
+      "timeout_sec": 300,
+      "stdout_format": "json",
+      "env_required": ["DATABASE_URL", "ENV_DEEPSEEK_API_KEY"],
+      "args": ["--once"]
+    },
+    {
       "id": "rzhd_watcher",
       "script": "agents/rzhd_watcher.py",
       "interpreter": "python",
@@ -169,8 +180,60 @@
       "schedule": "0 */2 * * *",
       "timeout_sec": 180,
       "stdout_format": "json",
-      "env_required": ["RZHD_API_TOKEN"],
-      "args": ["--from", "SPB", "--to", "MSK", "--car-types", "coupe,platzkart,sv", "--purpose", "university-holidays"]
+      "env_required": ["DATABASE_URL"],
+      "args": [
+        "--once",
+        "--from", "SPB",
+        "--to", "YEL",
+        "--car-types", "coupe,platzkart,sv",
+        "--purpose", "university-holidays"
+      ],
+      "poll_interval_sec": 1800,
+      "api_url": "https://ticket.rzd.ru/api/v1/railway-service/prices/train-pricing",
+      "suggest_url": "https://ticket.rzd.ru/api/v1/suggests",
+      "http_timeout_sec": 20,
+      "http_retries": 2,
+      "station_codes": {},
+      "telegram": {
+        "enabled": true,
+        "script": "agents/telegram_sender.py",
+        "timeout_sec": 30
+      },
+      "ai": {
+        "base_url": "https://api.deepseek.com",
+        "api_key": "ENV_DEEPSEEK_API_KEY",
+        "model": "deepseek-chat",
+        "fallback_model": "deepseek-reasoner",
+        "max_tokens": 900,
+        "timeout_sec": 30,
+        "retry_attempts": 2,
+        "retry_base_delay_sec": 1.5
+      },
+      "academic_sources": {
+        "spbau": {
+          "enabled": true,
+          "university_name": "\u0410\u043b\u0444\u0451\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0443\u043d\u0438\u0432\u0435\u0440\u0441\u0438\u0442\u0435\u0442 (\u0421\u041f\u0431\u0410\u0423)",
+          "student_label": "\u0421\u044b\u043d (\u0421\u041f\u0431\u0410\u0423)",
+          "urls": ["https://spbau.ru/", "https://spbau.ru/education/"],
+          "from_station": "\u0421\u0430\u043d\u043a\u0442-\u041f\u0435\u0442\u0435\u0440\u0431\u0443\u0440\u0433",
+          "to_station": "\u0415\u043b\u0435\u0446",
+          "days_before_open": 90,
+          "car_types": ["coupe", "platzkart", "sv"],
+          "max_price_rub": null
+        },
+        "spbstu": {
+          "enabled": false,
+          "university_name": "\u0421\u041f\u0431\u041f\u0423 \u041f\u0435\u0442\u0440\u0430 \u0412\u0435\u043b\u0438\u043a\u043e\u0433\u043e",
+          "student_label": "\u0414\u043e\u0447\u043a\u0430 (\u0421\u041f\u0431\u041f\u0423)",
+          "urls": ["https://spbstu.ru/"],
+          "from_station": "\u0421\u0430\u043d\u043a\u0442-\u041f\u0435\u0442\u0435\u0440\u0431\u0443\u0440\u0433",
+          "to_station": "\u0415\u043b\u0435\u0446",
+          "days_before_open": 90,
+          "car_types": ["coupe", "platzkart", "sv"],
+          "max_price_rub": null
+        }
+      },
+      "manual_rules": []
     }
   ],
   "storage": {

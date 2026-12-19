@@ -21,6 +21,10 @@
   (`password_env_key`), пароль в ответ не попадает; фильтр `account_email` в
   папках и письмах; разбивка `mail.by_account` в сводке; воркер пропускает ящик
   без учётных данных и продолжает работать с остальными.
+* **Контур РЖД** (`CONTRACT-RZHD.md`) — окно продажи 90 дней и паритет формул
+  API↔вотчер; мульти-вузовый парсер каникул (СПбАУ активен, СПбПУ — шаблон до
+  `enabled: true`, два плеча СПб ↔ Елец); CRUD `/rzhd/rules`; параметризация
+  SQL и least privilege миграции `003`.
 
 Сеть, БД и LLM не используются: шлюз и модель подменяются фейками из
 `tests/test_api_tdd.py` (сборка приложения — та же `build_app`).
@@ -35,8 +39,10 @@ import argparse
 import asyncio
 import contextlib
 import io
+import re
 import sys
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -50,12 +56,15 @@ for _candidate in (str(PROJECT_ROOT), str(TESTS_DIR), str(AGENTS_DIR)):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 
+import academic_calendar_watcher as acw  # noqa: E402 - импорт после правки sys.path
 import mail_worker as mw  # noqa: E402 - импорт после правки sys.path
+import rzhd_watcher as rw  # noqa: E402 - импорт после правки sys.path
 from test_api_tdd import (  # noqa: E402 - переиспользуем фейки TDD-набора
     API_PREFIX,
     EMAIL_PAYLOAD,
     EMAIL_ROW,
     FOLDER_ROW,
+    RULE_ROW,
     FakeGateway,
     FakeLlm,
     build_app,
@@ -273,6 +282,9 @@ def test_database_outage_returns_503_envelope_without_stacktrace() -> None:
             ("DELETE", f"{API_PREFIX}/vacancies/7", None),
             ("GET", f"{API_PREFIX}/rzhd/tickets", None),
             ("POST", f"{API_PREFIX}/rzhd/tickets", TICKET_PAYLOAD),
+            ("GET", f"{API_PREFIX}/rzhd/rules", None),
+            ("POST", f"{API_PREFIX}/rzhd/rules", dict(RZHD_RULE_PAYLOAD)),
+            ("PATCH", f"{API_PREFIX}/rzhd/rules/3", {"is_active": False}),
             ("POST", f"{API_PREFIX}/ai/classify-preview", EMAIL_PAYLOAD),
         ]
         async with client_for(app) as client:
@@ -1976,3 +1988,757 @@ def test_run_worker_isolates_crashed_mailbox(monkeypatch: pytest.MonkeyPatch) ->
     assert "e***@gmail.com" in result["stderr"], "в логе — маска адреса"
     assert "evgeniy.oshkin@gmail.com" not in result["stderr"], "полный адрес в лог не попадает"
     assert "RuntimeError" in result["stderr"], "причина сбоя логируется"
+
+
+# ---------------------------------------------------------------------------
+# 16. Почтовый воркер: SINCE-фильтр и запрет удаления/перемещения писем.
+# ---------------------------------------------------------------------------
+IMAP_DAY_MONTHS: tuple[str, ...] = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+class _ImapResponse:
+    """Ответ IMAP-команды (``result`` + ``lines``), как у ``aioimaplib``."""
+
+    def __init__(self, result: str, lines: list[Any]) -> None:
+        self.result = result
+        self.lines = lines
+
+
+class DateAwareImap:
+    """Двойник IMAP: применяет ``SINCE`` к датам писем и журналирует команды."""
+
+    def __init__(self, messages: dict[str, dict[str, Any]]) -> None:
+        self.messages = messages
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def search(self, *criteria: str) -> _ImapResponse:
+        self.calls.append(("search", tuple(criteria)))
+        since: date | None = None
+        for index, token in enumerate(criteria):
+            if token.upper() == "SINCE" and index + 1 < len(criteria):
+                day, month, year = criteria[index + 1].split("-")
+                since = date(int(year), IMAP_DAY_MONTHS.index(month) + 1, int(day))
+        seqs = [
+            seq
+            for seq, message in self.messages.items()
+            if since is None or message["date"] >= since
+        ]
+        return _ImapResponse("OK", [" ".join(seqs).encode("ascii")])
+
+    async def fetch(self, seq: str, part: str) -> _ImapResponse:
+        self.calls.append(("fetch", (seq, part)))
+        message = self.messages[seq]
+        payload = message.get("header", b"") if "HEADER" in part else message.get("text", b"")
+        meta = f"{seq} FETCH (BODY[] {{{len(payload)}}}".encode("ascii")
+        return _ImapResponse("OK", [meta, payload, b")"])
+
+    async def store(self, seq: str, *args: str) -> _ImapResponse:
+        self.calls.append(("store", (seq, *args)))
+        return _ImapResponse("OK", [b"stored"])
+
+    async def expunge(self) -> _ImapResponse:  # pragma: no cover - не должен вызываться
+        self.calls.append(("expunge", ()))
+        return _ImapResponse("OK", [])
+
+    async def move(self, seq: str, mailbox: str) -> _ImapResponse:  # pragma: no cover
+        self.calls.append(("move", (seq, mailbox)))
+        return _ImapResponse("OK", [])
+
+    async def copy(self, seq: str, mailbox: str) -> _ImapResponse:  # pragma: no cover
+        self.calls.append(("copy", (seq, mailbox)))
+        return _ImapResponse("OK", [])
+
+    def command_names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+
+def _imap_message(
+    *, date_value: date, message_id: str, subject: str, body: str
+) -> dict[str, Any]:
+    """Письмо для :class:`DateAwareImap`: заголовки с ``Date`` и тело."""
+    header = (
+        "From: Alice <alice@example.org>\r\n"
+        "To: worker@test\r\n"
+        f"Subject: {subject}\r\n"
+        f"Date: {date_value.day:02d} {IMAP_DAY_MONTHS[date_value.month - 1]} "
+        f"{date_value.year} 12:00:00 +0300\r\n"
+        f"Message-ID: <{message_id}>\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: text/plain; charset="utf-8"\r\n'
+        "Content-Transfer-Encoding: 8bit\r\n"
+        "\r\n"
+    ).encode("utf-8")
+    return {"date": date_value, "header": header, "text": body.encode("utf-8")}
+
+
+class WorkerGateway:
+    """Мини-шлюз воркера: пишет записи emails/valuable_spam в память."""
+
+    def __init__(self) -> None:
+        self.email_records: list[Any] = []
+        self.valuable: list[tuple[int, Any]] = []
+        self.deleted: list[int] = []
+
+    async def upsert_email(self, record: Any) -> int:
+        self.email_records.append(record)
+        return len(self.email_records)
+
+    async def save_valuable_spam(self, email_id: int, record: Any) -> bool:
+        self.valuable.append((email_id, record))
+        return True
+
+    async def mark_email_deleted(self, email_id: int) -> None:
+        self.deleted.append(email_id)
+
+
+class RecordingNotifier:
+    """Двойник notifier ядра: всегда доставляет и копит payload-ы."""
+
+    def __init__(self) -> None:
+        self.payloads: list[dict[str, Any]] = []
+
+    async def send(self, payload: dict[str, Any]) -> bool:
+        self.payloads.append(dict(payload))
+        return True
+
+
+def _provider(**overrides: Any) -> Any:
+    """Провайдер IMAP для тестов воркера (фиктивный пароль из окружения не нужен)."""
+    base: dict[str, Any] = {
+        "id": "primary",
+        "host": "imap.mail.ru",
+        "username": "user@mail.ru",
+        "password": "unit-test-pass",
+        "mailbox": "INBOX",
+        "account_id": 1,
+    }
+    base.update(overrides)
+    return mw.ProviderSettings(**base)
+
+
+def _worker_settings(provider: Any, **overrides: Any) -> Any:
+    """Настройки воркера с одним провайдером и переопределениями."""
+    return replace(worker_settings(), providers=(provider,), **overrides)
+
+
+def _classifier(category: str, *, summary: str = "ok") -> Any:
+    """Фабрика классификатора-фейка для каскада воркера."""
+
+    async def classify(client: Any, ai: Any, envelope: Any, snippet: str) -> Any:
+        return mw.Classification(category=category, priority="HIGH", reason="test", summary=summary)
+
+    return classify
+
+
+def test_mail_worker_since_filter_skips_old_archive() -> None:
+    """Письма старше `max_age_days` не разбираются: IMAP `UNSEEN SINCE <дата>`."""
+    today = date.today()
+    imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today - timedelta(days=400),
+                message_id="old-2014@example.org",
+                subject="Old archive 2014",
+                body="very old message",
+            ),
+            "2": _imap_message(
+                date_value=today - timedelta(days=5),
+                message_id="fresh@example.org",
+                subject="Fresh message",
+                body="fresh text",
+            ),
+        }
+    )
+    provider = _provider()
+    settings = _worker_settings(provider, limits=mw.Limits(max_age_days=30))
+    gateway = WorkerGateway()
+    worker = mw.MailboxWorker(
+        settings,
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: imap,
+        classifier=_classifier("VACANCY"),
+        gateway=gateway,
+        once=True,
+    )
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            result["processed"] = await worker.poll_once(imap)
+
+    run(scenario)
+    processed = result["processed"]
+
+    searches = [args for name, args in imap.calls if name == "search"]
+    assert searches, "воркер обязан вызвать SEARCH"
+    criteria = searches[0]
+    assert criteria[0] == "UNSEEN"
+    assert criteria[1].upper() == "SINCE"
+    cutoff_expected = today - timedelta(days=30)
+    day, month, year = criteria[2].split("-")
+    cutoff = date(int(year), IMAP_DAY_MONTHS.index(month) + 1, int(day))
+    assert abs((cutoff - cutoff_expected).days) <= 1, f"SINCE={criteria[2]}"
+    # Старое письмо #1 не попало в SEARCH и не обрабатывалось вовсе.
+    assert processed == 1, processed
+    assert len(gateway.email_records) == 1
+    record = gateway.email_records[0]
+    assert "fresh@example.org" in record.external_id
+    assert record.subject == "Fresh message"
+    assert record.folder_name == "INBOX", "реальное имя папки IMAP сохраняется в БД"
+    store_seqs = [args[0] for name, args in imap.calls if name == "store"]
+    assert store_seqs == ["2"], "старое письмо не помечается и не трогается"
+    assert all("Seen" in str(args) for name, args in imap.calls if name == "store")
+
+    # Чистые хелперы критерия: фиксированная дата и отключение фильтра.
+    assert mw.imap_since_date(30, today=date(2026, 12, 19)) == "19-Nov-2026"
+    assert mw.build_search_criteria(("UNSEEN",), 30, today=date(2026, 12, 19)) == (
+        "UNSEEN",
+        "SINCE",
+        "19-Nov-2026",
+    )
+    assert mw.build_search_criteria(("UNSEEN",), 0, today=date(2026, 12, 19)) == ("UNSEEN",)
+
+
+def test_mail_worker_never_deletes_or_moves_messages() -> None:
+    """SPAM_VALUABLE: в ящике только `\\Seen`, письмо остаётся во «Входящих»."""
+    today = date.today()
+    provider = _provider()
+    settings = _worker_settings(provider)
+    assert settings.allow_move_or_delete is False, "удаление запрещено по умолчанию"
+    imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today,
+                message_id="promo@example.org",
+                subject="Promo SALE50",
+                body="Sale 50%",
+            )
+        }
+    )
+    gateway = WorkerGateway()
+    worker = mw.MailboxWorker(
+        settings,
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: imap,
+        classifier=_classifier("SPAM_VALUABLE", summary="Promo SALE50"),
+        gateway=gateway,
+        once=True,
+    )
+
+    async def scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            await worker.poll_once(imap)
+
+    run(scenario)
+
+    assert gateway.deleted == [], "mark_email_deleted не вызывается"
+    assert gateway.email_records[0].status == "classified"
+    assert gateway.email_records[0].is_deleted is False
+    assert gateway.email_records[0].folder_name == "INBOX"
+    assert gateway.valuable and gateway.valuable[0][1].folder_name == "INBOX"
+    store_calls = [args for name, args in imap.calls if name == "store"]
+    assert store_calls == [("1", "+FLAGS", r"(\Seen)")], store_calls
+    assert "Deleted" not in str(store_calls), "флаг \\Deleted без allow_move_or_delete запрещён"
+    commands = imap.command_names()
+    for forbidden in ("expunge", "move", "copy"):
+        assert forbidden not in commands, f"команда {forbidden} запрещена"
+
+    # Явное allow_move_or_delete=true возвращает легаси-ветку (только осознанно).
+    legacy_imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today,
+                message_id="promo2@example.org",
+                subject="Promo SALE60",
+                body="Sale 60%",
+            )
+        }
+    )
+    legacy_gateway = WorkerGateway()
+    legacy_settings = replace(settings, allow_move_or_delete=True)
+    legacy_worker = mw.MailboxWorker(
+        legacy_settings,
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: legacy_imap,
+        classifier=_classifier("SPAM_VALUABLE", summary="Promo SALE60"),
+        gateway=legacy_gateway,
+        once=True,
+    )
+
+    async def legacy_scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            await legacy_worker.poll_once(legacy_imap)
+
+    run(legacy_scenario)
+    legacy_stores = [args for name, args in legacy_imap.calls if name == "store"]
+    assert any("Deleted" in str(args) for args in legacy_stores), "явное разрешение работает"
+    assert legacy_gateway.deleted == [1]
+
+
+def test_mail_worker_config_sets_depth_and_forbids_delete() -> None:
+    """Боевой config: `max_age_days=30` и `allow_move_or_delete=false`."""
+    settings = mw.load_settings(PROJECT_ROOT / "config" / "orchestrator.json")
+    assert settings.limits.max_age_days == 30
+    assert settings.allow_move_or_delete is False
+    assert mw.DEFAULT_MAX_AGE_DAYS == 30
+
+
+# ---------------------------------------------------------------------------
+# 17. РЖД: окно продажи 90 дней — границы статусов и паритет API <-> вотчер.
+# ---------------------------------------------------------------------------
+def test_rzhd_window_status_boundaries() -> None:
+    """Окно 90 дней: expired/waiting_window/pre_open_burst/active_watch и паритет формул."""
+    today = date(2027, 1, 10)
+    days_before = 90
+    cases: tuple[tuple[date, str], ...] = (
+        (today - timedelta(days=1), "expired"),  # поезд уже ушёл
+        (today + timedelta(days=days_before + 4), "waiting_window"),  # 4 дня до открытия
+        (today + timedelta(days=days_before + 3), "pre_open_burst"),  # ровно 3 дня
+        (today + timedelta(days=days_before + 1), "pre_open_burst"),  # 1 день
+        (today + timedelta(days=days_before), "active_watch"),  # 0 дней - продажа открылась
+        (today, "active_watch"),  # день поездки - ещё продаётся
+    )
+    for target, expected in cases:
+        status_api = api.rzhd_window_status(target, days_before, today=today)
+        window = rw.compute_window(target, days_before, today=today)
+        assert status_api == expected, f"{target}: {status_api} != {expected}"
+        assert window.status == expected, f"{target}: {window.status} != {expected}"
+        # Паритет формул: API и вотчер считают одно и то же окно.
+        opened = api.rzhd_sales_open_date(target, days_before)
+        assert opened == rw.sales_open_date(target, days_before)
+        assert opened == target - timedelta(days=days_before)
+        assert (opened - today).days == window.days_until_open
+        assert rw.is_watchable(window) is (expected in {"pre_open_burst", "active_watch"})
+
+    # Окно по умолчанию - ровно 90 дней (РЖД открывает продажу за 90 суток).
+    assert rw.DEFAULT_DAYS_BEFORE_OPEN == 90
+    assert api.RZHD_DEFAULT_DAYS_BEFORE_OPEN == 90
+    far_target = today + timedelta(days=200)
+    assert rw.compute_window(far_target, today=today).sales_open_date == (
+        far_target - timedelta(days=90)
+    )
+    # Границы не зависят от литерала 90: days_before_open из правила сдвигает окно.
+    assert api.rzhd_window_status(today + timedelta(days=34), 30, today=today) == "waiting_window"
+    assert api.rzhd_window_status(today + timedelta(days=31), 30, today=today) == "pre_open_burst"
+    assert api.rzhd_window_status(today + timedelta(days=30), 30, today=today) == "active_watch"
+
+
+# ---------------------------------------------------------------------------
+# 18. Парсер учебных графиков: два вуза (СПбАУ активен, СПбПУ - шаблон), два плеча.
+# ---------------------------------------------------------------------------
+class CalendarFetcherStub:
+    """Двойник загрузчика графика: отдаёт заданный текст без сети."""
+
+    def __init__(self, pages: dict[str, str]) -> None:
+        self.pages = pages
+        self.seen: list[str] = []
+
+    async def fetch_source_text(self, source: Any) -> str:
+        self.seen.append(source.source_id)
+        return self.pages.get(source.source_id, "")
+
+
+class RulesGatewayStub:
+    """Двойник RzhdGateway: копит правила в памяти (UPSERT-ключ не нужен)."""
+
+    def __init__(self) -> None:
+        self.rules: list[Any] = []
+
+    async def upsert_rule(self, rule: Any) -> int:
+        self.rules.append(rule)
+        return len(self.rules)
+
+
+def test_academic_calendar_watcher_multi_university_and_two_legs() -> None:
+    """`spbau` активен, `spbstu` включается `enabled: true`; плечи СПб <-> Елец."""
+    settings = acw.load_calendar_settings(PROJECT_ROOT / "config" / "orchestrator.json")
+    sources = settings.sources
+    assert set(sources) == {"spbau", "spbstu"}, "в конфиге оба вуза"
+    spbau, spbstu = sources["spbau"], sources["spbstu"]
+    assert spbau.enabled is True, "СПбАУ (Алфёровский университет) активен"
+    assert spbstu.enabled is False, "СПбПУ Петра Великого - шаблон до enabled: true"
+    assert [source.source_id for source in acw.select_enabled_sources(sources)] == ["spbau"]
+    assert spbau.days_before_open == 90 and spbstu.days_before_open == 90
+    assert (spbau.from_station, spbau.to_station) == ("Санкт-Петербург", "Елец")
+    assert (spbstu.from_station, spbstu.to_station) == ("Санкт-Петербург", "Елец")
+    assert "СПбАУ" in spbau.university_name and "СПбПУ" in spbstu.university_name
+    assert all(url.startswith("https://") for url in spbau.urls + spbstu.urls)
+    assert spbau.max_price_rub is None and spbstu.max_price_rub is None
+
+    winter = [
+        acw.VacationPeriod(
+            title="Зимние каникулы", start_date=date(2026, 12, 26), end_date=date(2027, 1, 9)
+        )
+    ]
+    drafts = acw.build_rule_drafts(spbau, winter, today=date(2026, 12, 1))
+    assert len(drafts) == 2, "на каждый период - два плеча поездки"
+    outbound, inbound = drafts
+    assert (outbound.from_station, outbound.to_station) == ("Санкт-Петербург", "Елец")
+    assert outbound.target_date == date(2026, 12, 26), "туда - в первый день каникул"
+    assert (inbound.from_station, inbound.to_station) == ("Елец", "Санкт-Петербург")
+    assert inbound.target_date == date(2027, 1, 8), "обратно - накануне выхода на учёбу"
+    assert {outbound.source_id, inbound.source_id} == {"spbau"}
+    assert outbound.days_before_open == 90 and inbound.days_before_open == 90
+    assert outbound.student_label == "Сын (СПбАУ)"
+    assert inbound.student_label == "Сын (СПбАУ)"
+    assert outbound.academic_period == "Зимние каникулы"
+    assert list(outbound.car_types) == ["coupe", "platzkart", "sv"]
+    # Прошедшие периоды в правила не превращаются.
+    past = [
+        acw.VacationPeriod(
+            title="Осенние каникулы", start_date=date(2026, 10, 26), end_date=date(2026, 11, 8)
+        )
+    ]
+    assert acw.build_rule_drafts(spbau, past, today=date(2026, 12, 1)) == []
+
+    # Включение СПбПУ - только данными (`enabled: true`), без правки Python-кода.
+    sources_on = {**sources, "spbstu": replace(spbstu, enabled=True)}
+    assert {source.source_id for source in acw.select_enabled_sources(sources_on)} == {
+        "spbau",
+        "spbstu",
+    }
+    calendar_html = (
+        "<html><body><script>var x=1;</script>"
+        "<p>Зимние каникулы: 26.12.2026 - 09.01.2027</p></body></html>"
+    )
+
+    async def extract(source: Any, text: str) -> Any:
+        return acw.VacationSchedule(periods=winter)
+
+    fetcher = CalendarFetcherStub({"spbau": calendar_html, "spbstu": calendar_html})
+    gateway = RulesGatewayStub()
+    watcher = acw.AcademicCalendarWatcher(
+        settings,
+        sources=acw.select_enabled_sources(sources_on),
+        fetcher=fetcher,
+        extractor=extract,
+        gateway=gateway,
+    )
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            result["summary"] = await watcher.process_once(today=date(2026, 12, 1))
+
+    run(scenario)
+    summary = result["summary"]
+    assert summary["sources"] == 2, "оба вуза обойдены"
+    assert summary["stored"] == 4, "2 вуза x 2 плеча"
+    assert {rule.source_id for rule in gateway.rules} == {"spbau", "spbstu"}
+    labels = {rule.source_id: rule.student_label for rule in gateway.rules}
+    assert labels == {"spbau": "Сын (СПбАУ)", "spbstu": "Дочка (СПбПУ)"}
+
+    # HTML/PDF разбираются без браузера (Playwright/Chromium не нужен).
+    page_text = acw.html_to_text(calendar_html)
+    assert "Зимние каникулы" in page_text
+    assert "var x=1" not in page_text, "скрипты вырезаются из текста страницы"
+    links = acw.find_pdf_links(
+        '<a href="/files/grafik.pdf">PDF</a><a href="/page.html">HTML</a>',
+        "https://spbau.ru/education/",
+    )
+    assert links == ["https://spbau.ru/files/grafik.pdf"]
+    pdf = (
+        b"%PDF-1.4\n1 0 obj\nstream\nBT /F1 12 Tf (Winter holidays) Tj ET\n"
+        b"endstream\nendobj\n%%EOF"
+    )
+    assert acw.extract_pdf_text(pdf) == "Winter holidays"
+
+    # `args` воркеров из конфига принимаются их CLI (иначе ядро получит argparse exit 2).
+    document = rw.load_config_document(PROJECT_ROOT / "config" / "orchestrator.json")
+    block = rw.extract_rzhd_block(document)
+    parsed = rw.build_parser().parse_args([str(arg) for arg in block["args"]])
+    assert parsed.once is True
+    assert rw.monitoring_labels(parsed) == {
+        "from": "SPB",
+        "to": "YEL",
+        "car_types": ["coupe", "platzkart", "sv"],
+        "purpose": "university-holidays",
+    }
+    calendar_worker = [
+        worker for worker in document["workers"] if worker["id"] == "academic_calendar_watcher"
+    ]
+    assert len(calendar_worker) == 1, "воркер парсера графиков объявлен в конфиге"
+    assert acw.build_parser().parse_args(list(calendar_worker[0]["args"])).once is True
+
+
+# ---------------------------------------------------------------------------
+# 19. CRUD /api/v1/rzhd/rules: окно продажи, UPSERT, мягкое отключение, 422/404.
+# ---------------------------------------------------------------------------
+RZHD_RULE_PAYLOAD: dict[str, Any] = {
+    "source_id": "manual",
+    "from_station": "Санкт-Петербург",
+    "to_station": "Елец",
+    "target_date": "2027-03-01",
+    "student_label": "Вручную",
+    "car_types": ["coupe", "platzkart"],
+    "max_price_rub": 6000,
+    "days_before_open": 90,
+}
+
+
+def test_rzhd_rules_crud_endpoints() -> None:
+    """GET/POST/PATCH /rzhd/rules: окно 90 дней, UPSERT без дублей, `is_active`, 422/404/503."""
+
+    async def scenario() -> None:
+        gateway = FakeGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            listing = await client.get(f"{API_PREFIX}/rzhd/rules")
+            assert listing.status_code == 200, listing.text
+            body = listing.json()
+            assert body["total"] == 1
+            rule = body["items"][0]
+            target = date.fromisoformat(rule["target_date"])
+            assert rule["source_id"] == "spbau"
+            assert rule["sales_open_date"] == (target - timedelta(days=90)).isoformat()
+            assert rule["days_until_open"] == (
+                target - timedelta(days=90) - date.today()
+            ).days
+            assert rule["window_status"] == api.rzhd_window_status(
+                target, rule["days_before_open"]
+            )
+
+            # Фильтры по источнику/активности и валидация query -> 422.
+            by_source = await client.get(
+                f"{API_PREFIX}/rzhd/rules", params={"source_id": "spbau"}
+            )
+            assert by_source.status_code == 200 and by_source.json()["total"] == 1
+            manual = await client.get(
+                f"{API_PREFIX}/rzhd/rules", params={"source_id": "manual"}
+            )
+            assert manual.json()["total"] == 0
+            inactive = await client.get(
+                f"{API_PREFIX}/rzhd/rules", params={"is_active": False}
+            )
+            assert inactive.json()["total"] == 0
+            bad_source = await client.get(
+                f"{API_PREFIX}/rzhd/rules", params={"source_id": "SPB AU!"}
+            )
+            assert bad_source.status_code == 422
+
+            # POST: создание ручного правила -> 201 и поля окна продажи.
+            created = await client.post(f"{API_PREFIX}/rzhd/rules", json=RZHD_RULE_PAYLOAD)
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["id"] != rule["id"]
+            assert created_body["source_id"] == "manual"
+            assert created_body["car_types"] == ["coupe", "platzkart"]
+            assert created_body["sales_open_date"] == "2026-12-01", "2027-03-01 - 90 дней"
+            assert created_body["max_price_rub"] == 6000.0
+
+            # Повторный POST того же ключа -> 200 и без дубля (UPSERT).
+            again = await client.post(
+                f"{API_PREFIX}/rzhd/rules", json={**RZHD_RULE_PAYLOAD, "max_price_rub": 5500}
+            )
+            assert again.status_code == 200, again.text
+            assert again.json()["id"] == created_body["id"]
+            assert again.json()["max_price_rub"] == 5500.0
+            after_upsert = await client.get(f"{API_PREFIX}/rzhd/rules")
+            assert after_upsert.json()["total"] == 2, "UPSERT не плодит дубли"
+
+            # 422: пробельные станции, одинаковый маршрут, чужой вагон, пустой список, extra.
+            bad_payloads: tuple[dict[str, Any], ...] = (
+                {**RZHD_RULE_PAYLOAD, "from_station": "   "},
+                {**RZHD_RULE_PAYLOAD, "to_station": " Санкт-Петербург "},
+                {**RZHD_RULE_PAYLOAD, "car_types": ["wagon"]},
+                {**RZHD_RULE_PAYLOAD, "car_types": []},
+                {**RZHD_RULE_PAYLOAD, "days_before_open": 400},
+                {**RZHD_RULE_PAYLOAD, "target_date": "01.03.2027"},
+                {**RZHD_RULE_PAYLOAD, "source_id": "SPB AU"},
+                {**RZHD_RULE_PAYLOAD, "unknown_field": 1},
+            )
+            for payload in bad_payloads:
+                response = await client.post(f"{API_PREFIX}/rzhd/rules", json=payload)
+                assert response.status_code == 422, f"{payload}: {response.text[:200]}"
+
+            # PATCH: мягкое отключение (физического DELETE нет), параметры, 404/422.
+            rule_url = f"{API_PREFIX}/rzhd/rules/{created_body['id']}"
+            disabled = await client.patch(rule_url, json={"is_active": False})
+            assert disabled.status_code == 200, disabled.text
+            assert disabled.json()["is_active"] is False
+            assert created_body["id"] in gateway.rules, "строка осталась в БД, DELETE не вызывался"
+            assert not hasattr(gateway, "delete_rule"), "у шлюза нет удаления правил"
+
+            patched = await client.patch(
+                rule_url,
+                json={"is_active": True, "max_price_rub": None, "car_types": ["sv"]},
+            )
+            assert patched.status_code == 200, patched.text
+            assert patched.json()["is_active"] is True
+            assert patched.json()["max_price_rub"] is None, "лимит цены снимается null"
+            assert patched.json()["car_types"] == ["sv"]
+
+            missing = await client.patch(
+                f"{API_PREFIX}/rzhd/rules/9999", json={"is_active": False}
+            )
+            assert missing.status_code == 404 and error_code(missing) == "not_found"
+            assert (await client.patch(rule_url, json={})).status_code == 422, "пустое тело"
+            assert (await client.patch(rule_url, json={"hack": 1})).status_code == 422
+            assert (
+                await client.patch(rule_url, json={"days_before_open": 0})
+            ).status_code == 422
+            assert (
+                await client.patch(rule_url, json={"max_price_rub": -1})
+            ).status_code == 422
+            assert (await client.patch(rule_url, json={"car_types": []})).status_code == 422
+
+    run(scenario)
+
+    # Сбой PostgreSQL -> 503 db_unavailable в едином конверте, без стектрейса.
+    async def down_scenario() -> None:
+        app = build_app(gateway=FakeGateway(down=True))
+        async with client_for(app) as client:
+            listing = await client.get(f"{API_PREFIX}/rzhd/rules")
+            created = await client.post(f"{API_PREFIX}/rzhd/rules", json=RZHD_RULE_PAYLOAD)
+            patched = await client.patch(
+                f"{API_PREFIX}/rzhd/rules/3", json={"is_active": False}
+            )
+        for response in (listing, created, patched):
+            assert_json_error(response, 503)
+            assert error_code(response) == "db_unavailable"
+
+    run(down_scenario)
+
+
+# ---------------------------------------------------------------------------
+# 20. Параметризация SQL правил РЖД и least privilege миграции 003.
+# ---------------------------------------------------------------------------
+class RecordingPool:
+    """Пул, записывающий SQL и аргументы (проверка параметризации PATCH)."""
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        self.row = row
+        self.queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        self.queries.append((query, args))
+        if "returning id" in query.lower():
+            return {"id": self.row["id"]}
+        return dict(self.row)
+
+
+def test_rzhd_rule_sql_is_parameterized_and_migration_least_privilege() -> None:
+    """PATCH - только whitelisted-колонки и `$N`; гранты/RLS 003 без DELETE и BYPASSRLS."""
+    # 1. SQL правил в API: только позиционные параметры asyncpg, без DELETE.
+    rule_sql = {
+        "select": api.SQL_RULE_SELECT,
+        "by_id": api.SQL_RULE_BY_ID,
+        "insert": api.SQL_RULE_INSERT,
+        "update_by_key": api.SQL_RULE_UPDATE_BY_KEY,
+    }
+    for name, sql in rule_sql.items():
+        assert "%s" not in sql and "{" not in sql, f"{name}: подстановка строк запрещена"
+        assert "DELETE" not in sql.upper(), f"{name}: DELETE вне контракта"
+    for name, sql in (
+        ("by_id", api.SQL_RULE_BY_ID),
+        ("insert", api.SQL_RULE_INSERT),
+        ("update_by_key", api.SQL_RULE_UPDATE_BY_KEY),
+    ):
+        assert "$1" in sql, f"{name}: ожидается параметр $1"
+    assert "WHERE id = $1" in api.SQL_RULE_BY_ID
+    assert {f"${index}" for index in range(1, 13)} <= set(
+        re.findall(r"\$\d+", api.SQL_RULE_INSERT)
+    )
+    assert {f"${index}" for index in range(1, 13)} <= set(
+        re.findall(r"\$\d+", api.SQL_RULE_UPDATE_BY_KEY)
+    )
+    assert "ON CONFLICT (source_id, from_station, to_station, target_date)" in (
+        api.SQL_RULE_INSERT
+    ), "UPSERT по ключу правила"
+
+    # 2. Колонки PATCH - только из белого списка; неизвестные поля игнорируются.
+    allowed_fields = {
+        "is_active",
+        "days_before_open",
+        "car_types",
+        "max_price_rub",
+        "label",
+        "student_label",
+        "university_name",
+        "academic_period",
+        "target_date",
+    }
+    assert set(api.RULE_PATCH_COLUMNS) == allowed_fields
+    assert set(api.RULE_PATCH_COLUMNS.values()) == allowed_fields, "column == field"
+    assert "from_station" not in api.RULE_PATCH_COLUMNS, "ключ правила не меняется"
+    assert "source_id" not in api.RULE_PATCH_COLUMNS, "источник не переписывается"
+
+    async def patch_sql_scenario() -> None:
+        pool = RecordingPool(dict(RULE_ROW))
+        gateway = api.AsyncpgGateway(pool)
+        updated = await gateway.update_rule(
+            3,
+            {"is_active": False, "student_label": "Тест", "evil; DROP TABLE x": 1},
+        )
+        assert updated is not None and updated["id"] == 3
+        update_sql, update_args = pool.queries[0]
+        assert update_sql.startswith("UPDATE rzhd_watch_rules SET ")
+        assert "is_active = $2" in update_sql and "student_label = $3" in update_sql
+        assert "WHERE id = $1" in update_sql
+        assert "evil" not in update_sql and "DROP" not in update_sql.upper()
+        assert update_args == (3, False, "Тест"), "значения уходят параметрами $N"
+        assert pool.queries[1][0] == api.SQL_RULE_BY_ID and pool.queries[1][1] == (3,)
+
+    run(patch_sql_scenario)
+
+    # 3. SQL вотчера РЖД: параметры $N, мягкое отключение, без DELETE.
+    watcher_sql = (
+        rw.SQL_FETCH_RULES,
+        rw.SQL_UPSERT_RULE,
+        rw.SQL_TOUCH_RULE,
+        rw.SQL_TICKET_INSERT,
+        rw.SQL_TICKET_UPDATE_BY_KEY,
+        rw.SQL_TICKET_NOTIFIED,
+    )
+    for sql in watcher_sql:
+        assert "DELETE" not in sql.upper(), "строки не удаляются"
+        assert "%s" not in sql and "{" not in sql
+    for sql in watcher_sql[1:]:
+        assert "$1" in sql, "значения уходят параметрами $N"
+    assert "WHERE is_active" in rw.SQL_FETCH_RULES, "выключенные правила не опрашиваются"
+    assert "ON CONFLICT (source_id, from_station, to_station, target_date)" in (
+        rw.SQL_UPSERT_RULE
+    )
+
+    # 4. Миграция 003: аддитивная, navigator_worker без DELETE и без BYPASSRLS.
+    migration = (
+        PROJECT_ROOT / "db" / "migrations" / "003_rzhd_watch_rules.sql"
+    ).read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS rzhd_watch_rules" in migration
+    assert "days_before_open INTEGER     NOT NULL DEFAULT 90" in migration
+    assert "CHECK (source_id ~ '^[a-z0-9_-]+$')" in migration
+    assert "(source_id, from_station, to_station, target_date)" in migration
+    assert "GRANT SELECT, INSERT, UPDATE ON rzhd_watch_rules TO navigator_worker;" in migration
+    assert (
+        "GRANT USAGE, SELECT ON SEQUENCE rzhd_watch_rules_id_seq TO navigator_worker;"
+        in migration
+    )
+    assert (
+        re.search(r"GRANT[^;]*\bDELETE\b[^;]*rzhd_watch_rules", migration, re.IGNORECASE) is None
+    ), "DELETE роли не выдаётся"
+    assert (
+        re.search(r"(GRANT|ALTER\s+ROLE)[^;]*BYPASSRLS", migration, re.IGNORECASE) is None
+    ), "BYPASSRLS роли не выдаётся"
+    assert "ALTER TABLE rzhd_watch_rules ENABLE ROW LEVEL SECURITY;" in migration
+    assert "CREATE POLICY rzhd_watch_rules_worker_all" in migration
+    assert "USING (TRUE)" in migration and "WITH CHECK (TRUE)" in migration
+    assert re.search(r"CREATE POLICY[^;]*TO navigator_worker", migration) is not None
+    assert "schema_migrations" in migration and "003_rzhd_watch_rules" in migration
+    # Аддитивность: другие таблицы миграция не меняет и ничего не удаляет.
+    assert "DROP TABLE" not in migration.upper()
+    assert "DROP COLUMN" not in migration.upper()
+    assert set(re.findall(r"ALTER TABLE\s+(\w+)", migration)) == {"rzhd_watch_rules"}
+    assert set(re.findall(r"GRANT[^;]*?\bON\s+(?:SEQUENCE\s+)?(\w+)", migration)) == {
+        "rzhd_watch_rules",
+        "rzhd_watch_rules_id_seq",
+    }
+
