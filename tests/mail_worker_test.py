@@ -22,7 +22,7 @@ import re
 import sys
 import tempfile
 from collections import namedtuple
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -149,12 +149,43 @@ def simple_message(
     ]
     return "\r\n".join(lines).encode("utf-8")
 
+IMAP_MONTHS: tuple[str, ...] = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+def _imap_date(token: str) -> date:
+    """Разбирает ``DD-Mon-YYYY`` из IMAP-критерия в :class:`date`."""
+    day, month, year = token.split("-")
+    return date(int(year), IMAP_MONTHS.index(month) + 1, int(day))
+
+
+def _search_matches(message: Mapping[str, Any], criteria: Sequence[str]) -> bool:
+    """Применяет к письму ``SINCE``/``BEFORE``: письма без даты проходят всегда."""
+    index = 0
+    while index < len(criteria):
+        token = criteria[index].upper()
+        if token in {"SINCE", "BEFORE"} and index + 1 < len(criteria):
+            moment = _imap_date(criteria[index + 1])
+            sent = message.get("date")
+            if isinstance(sent, date):
+                if token == "SINCE" and sent < moment:
+                    return False
+                if token == "BEFORE" and sent >= moment:
+                    return False
+            index += 2
+            continue
+        index += 1
+    return True
+
+
 class FakeImap:
     """Минимальный двойник ``aioimaplib.IMAP4_SSL`` (только используемые команды)."""
 
     def __init__(
         self,
-        messages: dict[str, dict[str, bytes]],
+        messages: dict[str, dict[str, Any]],
         *,
         fail_login_times: int = 0,
         fail_hello_times: int = 0,
@@ -164,6 +195,8 @@ class FakeImap:
         self.messages = messages
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.seen: list[str] = []
+        self.deleted: list[str] = []
+        self.expunged = 0
         self.fail_login_times = fail_login_times
         self.fail_hello_times = fail_hello_times
         self.select_result = select_result
@@ -193,7 +226,10 @@ class FakeImap:
 
     async def search(self, *criteria: str) -> Response:
         self.calls.append(("search", tuple(criteria)))
-        return Response("OK", [" ".join(self.messages).encode("ascii")])
+        seqs = [
+            seq for seq, message in self.messages.items() if _search_matches(message, criteria)
+        ]
+        return Response("OK", [" ".join(seqs).encode("ascii")])
 
     async def list(self, reference_name: str, mailbox_pattern: str) -> Response:
         self.calls.append(("list", (reference_name, mailbox_pattern)))
@@ -215,7 +251,14 @@ class FakeImap:
         self.calls.append(("store", (seq, *args)))
         if any("Seen" in arg for arg in args):
             self.seen.append(seq)
+        if any("Deleted" in arg for arg in args):
+            self.deleted.append(seq)
         return Response("OK", [b"stored"])
+
+    async def expunge(self) -> Response:
+        self.calls.append(("expunge", ()))
+        self.expunged += 1
+        return Response("OK", [b"expunged"])
 
     async def logout(self) -> Response:
         self.logged_out = True
@@ -423,6 +466,7 @@ def make_settings(
     reconnect: mw.ReconnectSettings | None = None,
     enabled: bool = True,
     allow_move_or_delete: bool = False,
+    allow_spam_purge: bool = False,
 ) -> mw.Settings:
     """Собирает ``Settings`` напрямую, без чтения файла конфигурации."""
     return mw.Settings(
@@ -435,6 +479,7 @@ def make_settings(
         or mw.ReconnectSettings(initial_delay_sec=0.01, max_delay_sec=0.04, backoff_factor=1.5),
         providers=(provider or make_provider(),),
         allow_move_or_delete=allow_move_or_delete,
+        allow_spam_purge=allow_spam_purge,
     )
 
 
@@ -485,6 +530,24 @@ def single_message(
             "body": simple_message(sender=sender, subject=subject, body=body, message_id=message_id),
         }
     }
+
+
+def message_with_date(
+    *,
+    sent: date,
+    message_id: str,
+    subject: str,
+    body: str = "Body text",
+    sender: str = "Shop <promo@shop.test>",
+) -> dict[str, Any]:
+    """Письмо :class:`FakeImap` с датой: нужно для критериев ``SINCE``/``BEFORE``."""
+    payload = single_message(
+        sender=sender,
+        subject=subject,
+        body=body,
+        message_id=message_id,
+    )["1"]
+    return {**payload, "date": sent}
 
 def test_text_helpers() -> None:
     """Белый список, MIME-заголовки, парсинг ответов IMAP, превью тела."""
@@ -806,6 +869,11 @@ def test_project_config() -> None:
     check(
         "config: limits",
         settings.limits.snippet_bytes == 4096 and settings.limits.max_delivery_attempts == 3,
+    )
+    check(
+        "config: spam cleanup",
+        settings.limits.spam_cleanup_days == 30 and settings.allow_spam_purge is True,
+        (settings.limits.spam_cleanup_days, settings.allow_spam_purge),
     )
     check(
         "config: reconnect",
@@ -1304,6 +1372,147 @@ async def test_valuable_spam_flow() -> None:
     check("valuable legacy: db mark deleted", legacy_gateway.deleted == [1])
 
 
+async def test_spam_folder_cleanup() -> None:
+    """Папка «Спам»: свежие письма разбираются, старые (>30 дней) чистятся EXPUNGE."""
+    today = datetime.now().date()
+
+    # Распознавание «Спама»: имя папки или IMAP-атрибут \Junk.
+    for name in ("Spam", "Спам", "Junk", "Bulk", "[Gmail]/Spam", "INBOX/Spam", "Junk E-mail"):
+        check(f"spam: folder name {name!r}", mw.is_spam_folder(name))
+    check("spam: attribute special_use", mw.is_spam_folder("Фильтры", special_use="junk"))
+    check("spam: attribute flag", mw.is_spam_folder("Фильтры", flags=(r"\Junk",)))
+    check("spam: inbox is not spam", not mw.is_spam_folder("INBOX"))
+    check("spam: empty name", not mw.is_spam_folder(""))
+    check(
+        "spam: before date helper",
+        mw.imap_before_date(30, today=date(2026, 12, 19)) == "19-Nov-2026",
+        mw.imap_before_date(30, today=date(2026, 12, 19)),
+    )
+
+    account = make_account(mailbox="Spam")
+    provider = account.to_provider()
+    check("spam: provider mailbox detected", mw.is_spam_folder(provider.mailbox))
+
+    async def valuable_classifier(
+        client: Any, ai: Any, envelope: Any, snippet: str
+    ) -> mw.Classification:
+        return mw.Classification(
+            "SPAM_VALUABLE",
+            "HIGH",
+            "promo",
+            summary="Скидка 50%",
+            spam_tag="promo",
+            spam_url="https://shop.test/sale",
+        )
+
+    imap = FakeImap(
+        {
+            "1": message_with_date(
+                sent=today, message_id="fresh-spam@shop.test", subject="SALE 50%"
+            ),
+            "2": message_with_date(
+                sent=today - timedelta(days=400),
+                message_id="old-spam@shop.test",
+                subject="Old spam 2014",
+            ),
+        }
+    )
+    gateway = FakeGateway(accounts=[account])
+    worker = make_worker(
+        make_settings(provider=provider, allow_spam_purge=True),
+        imap,
+        notifier=FakeNotifier(),
+        classifier=valuable_classifier,
+        gateway=gateway,
+    )
+    with quiet():
+        processed = await worker.poll_once(imap)
+
+    check("spam: fresh processed", processed == 1, processed)
+    searches = [args for name, args in imap.calls if name == "search"]
+    check(
+        "spam: two searches (unseen + before)",
+        len(searches) == 2 and searches[0][:2] == ("UNSEEN", "SINCE"),
+        searches,
+    )
+    check(
+        "spam: before cutoff used",
+        len(searches) == 2 and searches[1][0].upper() == "BEFORE",
+        searches,
+    )
+    check(
+        "spam: valuable saved for fresh",
+        len(gateway.valuable) == 1
+        and "fresh-spam@shop.test" in gateway.valuable[0][1].external_id,
+        [record.external_id for _id, record in gateway.valuable],
+    )
+    stores = [args for name, args in imap.calls if name == "store"]
+    check("spam: seen for fresh", ("1", "+FLAGS", r"(\Seen)") in stores, stores)
+    check("spam: deleted for old", ("2", "+FLAGS", r"(\Deleted)") in stores, stores)
+    check("spam: old not marked seen", imap.seen == ["1"], imap.seen)
+    check("spam: expunge called once", imap.expunged == 1, imap.expunged)
+    check(
+        "spam: old message not classified",
+        all("old-spam" not in str(record.external_id) for record in gateway.emails),
+        [record.external_id for record in gateway.emails],
+    )
+
+    # allow_spam_purge=false: «Спам» не чистится (ни \Deleted, ни EXPUNGE).
+    quiet_imap = FakeImap(
+        {
+            "1": message_with_date(
+                sent=today - timedelta(days=400),
+                message_id="old-spam2@shop.test",
+                subject="Old spam",
+            )
+        }
+    )
+    quiet_worker = make_worker(
+        make_settings(provider=provider, allow_spam_purge=False),
+        quiet_imap,
+        notifier=FakeNotifier(),
+        classifier=valuable_classifier,
+        gateway=FakeGateway(accounts=[account]),
+    )
+    with quiet():
+        await quiet_worker.poll_once(quiet_imap)
+    check("spam purge off: no expunge", "expunge" not in quiet_imap.command_names())
+    check("spam purge off: no deleted flag", quiet_imap.deleted == [], quiet_imap.deleted)
+
+    # «Входящие»: даже при allow_spam_purge=true только UNSEEN SINCE и \Seen.
+    inbox_imap = FakeImap(
+        {
+            "1": message_with_date(sent=today, message_id="fresh@work.test", subject="Work"),
+            "2": message_with_date(
+                sent=today - timedelta(days=400), message_id="old@work.test", subject="Old"
+            ),
+        }
+    )
+    inbox_worker = make_worker(
+        make_settings(allow_spam_purge=True),
+        inbox_imap,
+        notifier=FakeNotifier(),
+        classifier=valuable_classifier,
+        gateway=FakeGateway(accounts=[account]),
+    )
+    with quiet():
+        await inbox_worker.poll_once(inbox_imap)
+    inbox_searches = [args for name, args in inbox_imap.calls if name == "search"]
+    check(
+        "inbox: only unseen since search",
+        len(inbox_searches) == 1 and inbox_searches[0][:2] == ("UNSEEN", "SINCE"),
+        inbox_searches,
+    )
+    inbox_stores = [args for name, args in inbox_imap.calls if name == "store"]
+    check(
+        "inbox: only seen flag",
+        bool(inbox_stores) and all("Seen" in str(args) for args in inbox_stores),
+        inbox_stores,
+    )
+    check("inbox: no deleted flag", inbox_imap.deleted == [], inbox_imap.deleted)
+    check("inbox: no expunge", "expunge" not in inbox_imap.command_names())
+
+
 async def test_folder_sync() -> None:
     """--sync-folders: LIST -> mail_folders, декодирование кириллицы Mail.ru."""
     account = make_account()
@@ -1598,6 +1807,8 @@ def test_artifacts() -> None:
     check("config: ascii only", re.search("[\u0400-\u04FF]", raw_config) is None)
     check("config: depth limit set", '"max_age_days": 30' in raw_config)
     check("config: delete forbidden", '"allow_move_or_delete": false' in raw_config)
+    check("config: spam cleanup days", '"spam_cleanup_days": 30' in raw_config)
+    check("config: spam purge allowed", '"allow_spam_purge": true' in raw_config)
     config = json.loads(raw_config)
     workers = [worker for worker in config["workers"] if worker.get("id") == "mail_worker"]
     check("config: mail_worker declared", len(workers) == 1)
@@ -1688,6 +1899,10 @@ def test_no_threads() -> None:
     check("source: sync folders mode", "--sync-folders" in source)
     check("source: dotenv loader", "load_dotenv" in source)
     check("source: dsn masking", "def mask_dsn" in source)
+    check(
+        "source: spam cleanup helpers",
+        "def is_spam_folder" in source and "def purge_old_spam" in source,
+    )
 
 
 def main() -> int:
@@ -1710,6 +1925,7 @@ def main() -> int:
         asyncio.run(test_cascade_edges())
         asyncio.run(test_reconnect())
         asyncio.run(test_valuable_spam_flow())
+        asyncio.run(test_spam_folder_cleanup())
         asyncio.run(test_folder_sync())
         asyncio.run(test_database_gateway())
         asyncio.run(test_retry_and_fallback())

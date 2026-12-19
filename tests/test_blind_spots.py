@@ -2008,7 +2008,7 @@ class _ImapResponse:
 
 
 class DateAwareImap:
-    """Двойник IMAP: применяет ``SINCE`` к датам писем и журналирует команды."""
+    """Двойник IMAP: применяет ``SINCE``/``BEFORE`` к датам писем и журналирует команды."""
 
     def __init__(self, messages: dict[str, dict[str, Any]]) -> None:
         self.messages = messages
@@ -2017,14 +2017,20 @@ class DateAwareImap:
     async def search(self, *criteria: str) -> _ImapResponse:
         self.calls.append(("search", tuple(criteria)))
         since: date | None = None
+        before: date | None = None
         for index, token in enumerate(criteria):
-            if token.upper() == "SINCE" and index + 1 < len(criteria):
+            if token.upper() in {"SINCE", "BEFORE"} and index + 1 < len(criteria):
                 day, month, year = criteria[index + 1].split("-")
-                since = date(int(year), IMAP_DAY_MONTHS.index(month) + 1, int(day))
+                moment = date(int(year), IMAP_DAY_MONTHS.index(month) + 1, int(day))
+                if token.upper() == "SINCE":
+                    since = moment
+                else:
+                    before = moment
         seqs = [
             seq
             for seq, message in self.messages.items()
-            if since is None or message["date"] >= since
+            if (since is None or message["date"] >= since)
+            and (before is None or message["date"] < before)
         ]
         return _ImapResponse("OK", [" ".join(seqs).encode("ascii")])
 
@@ -2039,7 +2045,8 @@ class DateAwareImap:
         self.calls.append(("store", (seq, *args)))
         return _ImapResponse("OK", [b"stored"])
 
-    async def expunge(self) -> _ImapResponse:  # pragma: no cover - не должен вызываться
+    async def expunge(self) -> _ImapResponse:
+        """EXPUNGE: допустим только для папки «Спам» (проверяется в тестах)."""
         self.calls.append(("expunge", ()))
         return _ImapResponse("OK", [])
 
@@ -2284,12 +2291,163 @@ def test_mail_worker_never_deletes_or_moves_messages() -> None:
     assert legacy_gateway.deleted == [1]
 
 
+def test_mail_worker_inbox_never_purges_old_messages() -> None:
+    """«Входящие»: даже при `allow_spam_purge=true` удаление и EXPUNGE запрещены."""
+    today = date.today()
+    provider = _provider()
+    settings = _worker_settings(provider, allow_spam_purge=True)
+    assert settings.allow_spam_purge is True
+    assert settings.limits.spam_cleanup_days == 30
+    imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today - timedelta(days=400),
+                message_id="archive@example.org",
+                subject="Old archive",
+                body="very old",
+            ),
+            "2": _imap_message(
+                date_value=today - timedelta(days=3),
+                message_id="fresh@example.org",
+                subject="Fresh",
+                body="fresh text",
+            ),
+        }
+    )
+    gateway = WorkerGateway()
+    worker = mw.MailboxWorker(
+        settings,
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: imap,
+        classifier=_classifier("VACANCY"),
+        gateway=gateway,
+        once=True,
+    )
+
+    async def scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            await worker.poll_once(imap)
+
+    run(scenario)
+
+    searches = [args for name, args in imap.calls if name == "search"]
+    assert len(searches) == 1, searches
+    assert searches[0][:2] == ("UNSEEN", "SINCE"), searches
+    assert "BEFORE" not in str(searches), "во «Входящих» BEFORE-поиск не выполняется"
+    stores = [args for name, args in imap.calls if name == "store"]
+    assert stores == [("2", "+FLAGS", r"(\Seen)")], stores
+    assert "Deleted" not in str(stores), "флаг \\Deleted во «Входящих» запрещён"
+    commands = imap.command_names()
+    for forbidden in ("expunge", "move", "copy"):
+        assert forbidden not in commands, f"команда {forbidden} во «Входящих» запрещена"
+    assert len(gateway.email_records) == 1
+    assert "fresh@example.org" in gateway.email_records[0].external_id
+
+
+def test_mail_worker_spam_folder_purges_only_old_messages() -> None:
+    """Папка «Спам»: свежие письма разбираются, старше 30 дней — `\\Deleted` + EXPUNGE."""
+    today = date.today()
+    provider = _provider(mailbox="Spam")
+    settings = _worker_settings(provider, allow_spam_purge=True)
+    assert mw.is_spam_folder(provider.mailbox)
+    imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today - timedelta(days=400),
+                message_id="old-spam@example.org",
+                subject="Old spam",
+                body="old spam text",
+            ),
+            "2": _imap_message(
+                date_value=today - timedelta(days=4),
+                message_id="fresh-spam@example.org",
+                subject="SALE 50%",
+                body="Sale 50%",
+            ),
+        }
+    )
+    gateway = WorkerGateway()
+    worker = mw.MailboxWorker(
+        settings,
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: imap,
+        classifier=_classifier("SPAM_VALUABLE", summary="Promo SALE50"),
+        gateway=gateway,
+        once=True,
+    )
+
+    async def scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            await worker.poll_once(imap)
+
+    run(scenario)
+
+    searches = [args for name, args in imap.calls if name == "search"]
+    assert len(searches) == 2, searches
+    assert searches[0][:2] == ("UNSEEN", "SINCE"), "свежий спам читается как обычно"
+    assert searches[1][0].upper() == "BEFORE", "старый спам ищется по BEFORE"
+    cutoff_day, cutoff_month, cutoff_year = searches[1][1].split("-")
+    cutoff = date(int(cutoff_year), IMAP_DAY_MONTHS.index(cutoff_month) + 1, int(cutoff_day))
+    assert abs((cutoff - (today - timedelta(days=30))).days) <= 1, f"BEFORE={searches[1][1]}"
+
+    stores = [args for name, args in imap.calls if name == "store"]
+    assert ("2", "+FLAGS", r"(\Seen)") in stores, stores
+    assert ("1", "+FLAGS", r"(\Deleted)") in stores, stores
+    commands = imap.command_names()
+    assert commands.count("expunge") == 1, "старый спам удаляется ровно одним EXPUNGE"
+    # Старое письмо не классифицировалось: в журнал и valuable_spam попало только свежее.
+    assert len(gateway.email_records) == 1
+    assert "fresh-spam@example.org" in gateway.email_records[0].external_id
+    assert gateway.email_records[0].folder_name == "Spam"
+    assert len(gateway.valuable) == 1
+    assert "fresh-spam@example.org" in gateway.valuable[0][1].external_id
+    assert gateway.deleted == [], "журнал emails не помечает старое спам-письмо удалённым"
+
+    # allow_spam_purge=false: очистка не выполняется даже в «Спаме».
+    off_imap = DateAwareImap(
+        {
+            "1": _imap_message(
+                date_value=today - timedelta(days=400),
+                message_id="old-spam2@example.org",
+                subject="Old spam 2",
+                body="old spam text",
+            )
+        }
+    )
+    off_worker = mw.MailboxWorker(
+        _worker_settings(provider),
+        provider,
+        ai_client=object(),
+        notifier=RecordingNotifier(),
+        imap_factory=lambda _provider: off_imap,
+        classifier=_classifier("SPAM_VALUABLE", summary="Promo"),
+        gateway=WorkerGateway(),
+        once=True,
+    )
+
+    async def off_scenario() -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            await off_worker.poll_once(off_imap)
+
+    run(off_scenario)
+    off_stores = [args for name, args in off_imap.calls if name == "store"]
+    assert "expunge" not in off_imap.command_names(), "без allow_spam_purge EXPUNGE запрещён"
+    assert "Deleted" not in str(off_stores), off_stores
+
+
 def test_mail_worker_config_sets_depth_and_forbids_delete() -> None:
-    """Боевой config: `max_age_days=30` и `allow_move_or_delete=false`."""
+    """Боевой config: `max_age_days=30`, `allow_move_or_delete=false`, очистка «Спама» 30 дней."""
     settings = mw.load_settings(PROJECT_ROOT / "config" / "orchestrator.json")
     assert settings.limits.max_age_days == 30
     assert settings.allow_move_or_delete is False
     assert mw.DEFAULT_MAX_AGE_DAYS == 30
+    assert settings.limits.spam_cleanup_days == 30
+    assert settings.allow_spam_purge is True
+    assert mw.DEFAULT_SPAM_CLEANUP_DAYS == 30
 
 
 # ---------------------------------------------------------------------------

@@ -63,11 +63,18 @@ Pydantic-схемой :class:`EmailClassification`
 * в поиске писем участвует IMAP-критерий ``UNSEEN SINCE <DD-Mon-YYYY>``, дата -
   ``today - max_age_days`` (``limits.max_age_days``, по умолчанию 30): старый
   непрочитанный архив за прошлые годы не разбирается и не жжёт токены;
-* воркер **никогда** не удаляет и не перемещает письма: после успешной
-  классификации и записи в БД письмо остаётся в своей папке и получает только
-  флаг ``STORE +FLAGS (\\Seen)``; ``\\Deleted`` выставляется лишь при явном
-  ``allow_move_or_delete: true`` (по умолчанию ``false``), ``EXPUNGE``/``MOVE``
-  не вызываются никогда;
+* во «Входящих» и остальных обычных папках воркер **никогда** не удаляет и не
+  перемещает письма: после успешной классификации и записи в БД письмо остаётся
+  в своей папке и получает только флаг ``STORE +FLAGS (\\Seen)``; ``\\Deleted``
+  выставляется лишь при явном ``allow_move_or_delete: true`` (по умолчанию
+  ``false``), ``EXPUNGE``/``MOVE`` для таких папок не вызываются никогда;
+* **папка «Спам»** (``Spam``, ``Спам``, ``Junk``, ``Bulk``, ``[Gmail]/Spam`` или
+  IMAP-атрибут ``\\Junk`` - :func:`is_spam_folder`): свежие письма
+  (``<= max_age_days``) разбираются как обычно (``SPAM_VALUABLE`` сохраняется в
+  БД и получает ``\\Seen``), а письма старше ``spam_cleanup_days`` (по умолчанию
+  30) удаляются автоочисткой: ``SEARCH BEFORE <DD-Mon-YYYY>`` →
+  ``STORE +FLAGS (\\Deleted)`` → ``EXPUNGE``. Автоочистка включается только при
+  ``allow_spam_purge: true`` и работает **строго** для папки «Спам»;
 * реальное имя папки IMAP сохраняется в БД (``mail_folders`` + ``emails.folder_id``),
   поэтому на дашборде письмо остаётся в «Входящих», а не «в архиве / спам».
 
@@ -178,6 +185,11 @@ DEFAULT_MAX_MESSAGES: int = 10
 DEFAULT_MAX_DELIVERY_ATTEMPTS: int = 3
 # Глубина истории писем для разбора: старый непрочитанный архив игнорируется.
 DEFAULT_MAX_AGE_DAYS: int = 30
+# Автоочистка папки «Спам»: письма старше N дней помечаются \Deleted и удаляются.
+DEFAULT_SPAM_CLEANUP_DAYS: int = 30
+# Маркеры имени папки «Спам» (регистр не важен): Spam, Спам, Junk, Bulk и производные
+# вроде "[Gmail]/Spam" или "Junk E-mail". Атрибут \Junk проверяется отдельно.
+SPAM_FOLDER_MARKERS: tuple[str, ...] = ("spam", "junk", "bulk", "спам")
 # Английские сокращения месяцев для IMAP-критерия SINCE (RFC 3501):
 # фиксированная таблица не зависит от локали Windows (strftime("%b") даёт «дек»).
 IMAP_MONTH_ABBREVIATIONS: tuple[str, ...] = (
@@ -481,6 +493,8 @@ class Limits:
     max_delivery_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS
     # Глубина истории: письма старее max_age_days не запрашиваются (IMAP SINCE).
     max_age_days: int = DEFAULT_MAX_AGE_DAYS
+    # Автоочистка «Спама»: письма старше spam_cleanup_days удаляются (IMAP BEFORE).
+    spam_cleanup_days: int = DEFAULT_SPAM_CLEANUP_DAYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +566,9 @@ class Settings:
     # Удаление/перемещение писем в ящике запрещено по умолчанию: воркер ставит
     # только \Seen. Флаг \Deleted возможен лишь при явном true в конфиге.
     allow_move_or_delete: bool = False
+    # Автоочистка папки «Спам» (и только её): письма старше spam_cleanup_days
+    # помечаются \Deleted и удаляются EXPUNGE. По умолчанию выключено.
+    allow_spam_purge: bool = False
 
 
 class EmailClassification(BaseModel):
@@ -1102,17 +1119,59 @@ def parse_search_lines(lines: Iterable[Any]) -> list[str]:
     return numbers
 
 
-def imap_since_date(max_age_days: int, *, today: date | None = None) -> str:
-    """Дата для IMAP-критерия ``SINCE``: ``DD-Mon-YYYY`` (``today - max_age_days``).
+def format_imap_date(value: date) -> str:
+    """Форматирует дату для IMAP-критерия (RFC 3501 §6.4.4): ``DD-Mon-YYYY``.
 
     Месяц берётся из фиксированной таблицы :data:`IMAP_MONTH_ABBREVIATIONS`,
-    поэтому результат одинаков на любой локали Windows (RFC 3501 §6.4.4 требует
-    английские сокращения ``Jan``..``Dec``).
+    поэтому результат одинаков на любой локали Windows (английские сокращения
+    ``Jan``..``Dec`` вместо локализованных).
     """
+    month = IMAP_MONTH_ABBREVIATIONS[value.month - 1]
+    return f"{value.day:02d}-{month}-{value.year:04d}"
+
+
+def imap_cutoff_date(days: int, *, today: date | None = None) -> date:
+    """Граница глубины ``today - days`` (отрицательное значение считается нулём)."""
     moment = today or datetime.now(tz=MSK_FALLBACK).date()
-    cutoff = moment - timedelta(days=max(0, int(max_age_days)))
-    month = IMAP_MONTH_ABBREVIATIONS[cutoff.month - 1]
-    return f"{cutoff.day:02d}-{month}-{cutoff.year:04d}"
+    return moment - timedelta(days=max(0, int(days)))
+
+
+def imap_since_date(max_age_days: int, *, today: date | None = None) -> str:
+    """Дата для IMAP-критерия ``SINCE``: ``DD-Mon-YYYY`` (``today - max_age_days``)."""
+    return format_imap_date(imap_cutoff_date(max_age_days, today=today))
+
+
+def imap_before_date(cleanup_days: int, *, today: date | None = None) -> str:
+    """Дата для IMAP-критерия ``BEFORE``: ``DD-Mon-YYYY`` (``today - cleanup_days``).
+
+    Нужна автоочистке папки «Спам»: ``BEFORE`` отбирает письма с внутренней датой
+    строго раньше границы, то есть старше ``spam_cleanup_days`` дней.
+    """
+    return format_imap_date(imap_cutoff_date(cleanup_days, today=today))
+
+
+def is_spam_folder(
+    name: str,
+    *,
+    flags: Iterable[str] = (),
+    special_use: str | None = None,
+) -> bool:
+    """``True``, если папка - «Спам» (по имени или по IMAP-атрибуту ``\\Junk``).
+
+    Распознаются стандартные имена (``Spam``, ``Спам``, ``Junk``, ``Bulk``,
+    ``Junk E-mail``, ``[Gmail]/Spam`` и производные), IMAP-флаг ``\\Junk`` и
+    ``special_use == "junk"`` из ответа ``LIST``. Только для такой папки
+    разрешена автоочистка (``\\Deleted`` + ``EXPUNGE``): «Входящие» и остальные
+    папки воркер не чистит никогда.
+    """
+    if as_text(special_use).lstrip("\\").lower() == "junk":
+        return True
+    if any(as_text(flag).lstrip("\\").lower() == "junk" for flag in flags):
+        return True
+    text = normalize_whitespace(as_text(name)).lower()
+    if not text:
+        return False
+    return any(marker in text for marker in SPAM_FOLDER_MARKERS)
 
 
 def build_search_criteria(
@@ -1581,6 +1640,9 @@ def parse_limits(raw: Any) -> Limits:
             block.get("max_delivery_attempts"), DEFAULT_MAX_DELIVERY_ATTEMPTS
         ),
         max_age_days=as_int(block.get("max_age_days"), DEFAULT_MAX_AGE_DAYS, minimum=0),
+        spam_cleanup_days=as_int(
+            block.get("spam_cleanup_days"), DEFAULT_SPAM_CLEANUP_DAYS, minimum=0
+        ),
     )
 
 
@@ -1690,6 +1752,15 @@ def load_settings(
             limits,
             max_age_days=as_int(block.get("max_age_days"), limits.max_age_days, minimum=0),
         )
+    # ``spam_cleanup_days`` допускается и в ``limits``, и на верхнем уровне блока
+    # (``workers.mail_worker.spam_cleanup_days``) - как в config/orchestrator.json.
+    if block.get("spam_cleanup_days") is not None:
+        limits = replace(
+            limits,
+            spam_cleanup_days=as_int(
+                block.get("spam_cleanup_days"), limits.spam_cleanup_days, minimum=0
+            ),
+        )
 
     return Settings(
         config_path=path,
@@ -1701,6 +1772,7 @@ def load_settings(
         providers=tuple(providers),
         database=parse_database_settings(document),
         allow_move_or_delete=as_bool(block.get("allow_move_or_delete"), False),
+        allow_spam_purge=as_bool(block.get("allow_spam_purge"), False),
     )
 
 CLASSIFIER_SYSTEM_PROMPT: str = (
@@ -2644,11 +2716,70 @@ class MailboxWorker:
             raise ImapCommandTimeout(f"{label}: timeout {timeout:g}s") from exc
 
     # --- опрос ящика ------------------------------------------------------
+    def _is_spam_mailbox(self) -> bool:
+        """``True``, если обслуживаемая папка - «Спам» (имя или атрибут ``\\Junk``)."""
+        return is_spam_folder(self._provider.mailbox)
+
+    async def purge_old_spam(self, client: Any) -> int:
+        """Автоочистка папки «Спам»: письма старше ``spam_cleanup_days`` удаляются.
+
+        Работает **только** для папки «Спам» (:func:`is_spam_folder`) и только при
+        ``allow_spam_purge: true``: ``SEARCH BEFORE <DD-Mon-YYYY>`` →
+        ``STORE +FLAGS (\\Deleted)`` по каждому письму → ``EXPUNGE``. Во
+        «Входящих» и остальных папках метод не делает ничего: там удаление и
+        перемещение писем запрещены.
+
+        :returns: число удалённых писем (0 - очистка не требовалась или запрещена).
+        :raises ImapSessionError: сбой команды IMAP - вызывающий код переподключится.
+        """
+        provider = self._provider
+        settings = self._settings
+        if not self._is_spam_mailbox():
+            return 0
+        if not settings.allow_spam_purge:
+            log(
+                f"[{provider.id}] спам-очистка отключена (allow_spam_purge=false): "
+                f"папка {provider.mailbox} не чистится"
+            )
+            return 0
+        days = settings.limits.spam_cleanup_days
+        if days <= 0:
+            return 0
+        cutoff = imap_before_date(days)
+        response = await self._command(client.search, "BEFORE", cutoff, label="search spam")
+        numbers = parse_search_lines(getattr(response, "lines", []))
+        if not numbers:
+            return 0
+        marked = 0
+        for seq in numbers:
+            try:
+                await self._command(
+                    client.store, seq, "+FLAGS", r"(\Deleted)", label=f"store {seq} Deleted"
+                )
+            except ImapSessionError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - пометка одного письма не срывает очистку
+                log(f"[{provider.id}] спам #{seq}: не удалось пометить \\Deleted: {exc}")
+                continue
+            marked += 1
+        if not marked:
+            return 0
+        await self._command(client.expunge, label="expunge spam")
+        log(
+            f"[{provider.id}] спам-очистка: удалено писем={marked} "
+            f"(старше {days} дн, BEFORE {cutoff})"
+        )
+        emit_event(provider.id, "spam_purged", deleted=marked, cutoff=cutoff)
+        return marked
+
     async def poll_once(self, client: Any) -> int:
-        """Один цикл опроса: ``SEARCH`` → обработка писем.
+        """Один цикл опроса: ``SEARCH`` → обработка писем → очистка «Спама».
 
         Поиск идёт критерием ``UNSEEN SINCE <DD-Mon-YYYY>`` (``limits.max_age_days``,
         по умолчанию 30 дней): старый непрочитанный архив не попадает в обработку.
+        После обработки письма во «Входящих» и обычных папках получают только
+        ``STORE +FLAGS (\\Seen)``; удаляются и чистятся только старые письма папки
+        «Спам» (:meth:`purge_old_spam`, при ``allow_spam_purge: true``).
 
         Ошибка одного письма не рвёт сессию: она логируется, письмо остаётся
         непрочитанным и будет повторено в следующем цикле.
@@ -2660,25 +2791,27 @@ class MailboxWorker:
         criteria = build_search_criteria(provider.search, self._settings.limits.max_age_days)
         response = await self._command(client.search, *criteria, label="search")
         numbers = parse_search_lines(getattr(response, "lines", []))
-        if not numbers:
-            log(f"[{provider.id}] новых писем нет")
-            return 0
-
-        budget = min(provider.max_messages, self._settings.limits.max_messages_per_poll)
-        pending = numbers[:budget]
-        log(f"[{provider.id}] непрочитанных={len(numbers)}, к обработке={len(pending)}")
         processed = 0
-        for seq in pending:
-            try:
-                action = await self._handle_message(client, seq)
-            except (ImapSessionError, asyncio.CancelledError):
-                raise
-            except Exception as exc:  # noqa: BLE001 - одно письмо не должно ронять весь ящик
-                log(f"[{provider.id}] письмо #{seq}: ошибка {type(exc).__name__}: {exc}")
-                action = "error"
-            emit_event(provider.id, action, seq=seq)
-            if action not in {"error", "ai_error", "ai_unavailable", "delivery_failed"}:
-                processed += 1
+        if numbers:
+            budget = min(provider.max_messages, self._settings.limits.max_messages_per_poll)
+            pending = numbers[:budget]
+            log(f"[{provider.id}] непрочитанных={len(numbers)}, к обработке={len(pending)}")
+            for seq in pending:
+                try:
+                    action = await self._handle_message(client, seq)
+                except (ImapSessionError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - одно письмо не должно ронять весь ящик
+                    log(f"[{provider.id}] письмо #{seq}: ошибка {type(exc).__name__}: {exc}")
+                    action = "error"
+                emit_event(provider.id, action, seq=seq)
+                if action not in {"error", "ai_error", "ai_unavailable", "delivery_failed"}:
+                    processed += 1
+        else:
+            log(f"[{provider.id}] новых писем нет")
+        # Автоочистка старого «Спама»: строго для папки «Спам» и только при
+        # allow_spam_purge=true; во «Входящих» удаление/перемещение запрещено.
+        await self.purge_old_spam(client)
         return processed
 
     async def _command(
@@ -3000,8 +3133,11 @@ class MailboxWorker:
 
         По умолчанию (``allow_move_or_delete: false``) воркер ничего не удаляет и
         не перемещает: письмо остаётся в своей папке и получает только ``\\Seen``.
-        ``EXPUNGE``/``MOVE``/``COPY`` не вызываются никогда - физическое удаление
-        и перенос в «Спам»/«Корзину» вне контракта воркера.
+        ``EXPUNGE``/``MOVE``/``COPY`` для «Входящих» и обычных папок не вызываются
+        никогда - физическое удаление и перенос в «Спам»/«Корзину» вне контракта
+        воркера. Единственное исключение - автоочистка папки «Спам»
+        (:meth:`purge_old_spam`): там ``EXPUNGE`` допустим и только для писем
+        старше ``spam_cleanup_days``.
 
         :returns: ``True``, если флаг ``\\Deleted`` реально выставлен.
         """
@@ -3298,8 +3434,10 @@ def describe_settings(settings: Settings, providers: Sequence[ProviderSettings])
             "summary_chars": limits.summary_chars,
             "max_delivery_attempts": limits.max_delivery_attempts,
             "max_age_days": limits.max_age_days,
+            "spam_cleanup_days": limits.spam_cleanup_days,
         },
         "allow_move_or_delete": settings.allow_move_or_delete,
+        "allow_spam_purge": settings.allow_spam_purge,
         "reconnect": {
             "initial_delay_sec": settings.reconnect.initial_delay_sec,
             "max_delay_sec": settings.reconnect.max_delay_sec,
@@ -3400,6 +3538,8 @@ def run(args: argparse.Namespace) -> int:
             f"(с учётными данными={ready}), "
             f"глубина={settings.limits.max_age_days}дн, "
             f"удаление/перемещение={'разрешено' if settings.allow_move_or_delete else 'запрещено'}, "
+            f"спам-очистка={'вкл' if settings.allow_spam_purge else 'выкл'} "
+            f"({settings.limits.spam_cleanup_days}дн), "
             f"ИИ={'готов' if settings.ai.ready else 'выключен'}, "
             f"PostgreSQL={'настроен' if settings.database.ready else 'не настроен'}, "
             f"ядро={settings.core.masked_endpoint}"

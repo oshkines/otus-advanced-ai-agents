@@ -493,17 +493,20 @@ ORDER BY m.email, f.name;
 | Таймаут 15 с | `ai.timeout_sec` + `asyncio.wait_for` | тест `test_retry_and_fallback` |
 | 3 retry с экспоненциальной задержкой | `request_chat` | счётчик вызовов фейкового клиента |
 | Fallback на резервную модель | `ai.fallback_model` | модель в тесте переключается |
-| `SPAM_VALUABLE` → `valuable_spam` + `\Deleted` | `_handle_non_critical`/`_save_valuable_spam` | тест `test_valuable_spam_flow` |
+| `SPAM_VALUABLE` → `valuable_spam` + `\Seen` (письмо остаётся в папке) | `_handle_valuable_spam`/`_save_valuable_spam` | тест `test_valuable_spam_flow` |
 
 ## 12. Допущения и ограничения
 
 1. **Один владелец.** `vacancies` и `rzhd_tickets` не содержат `owner_id`:
    проект однопользовательский (PRD §1). При появлении второго пользователя
    добавляется `owner_id` и политика `owner_id = current_setting('app.owner_id')`.
-2. **`\Deleted` без `EXPUNGE`.** Воркер помечает письмо на удаление, но не
-   вызывает `EXPUNGE`: команда удаляет все помеченные письма в папке, включая
-   чужие. Очистка выполняется почтовым клиентом или отдельной админской
-   задачей (`UID EXPUNGE` по списку seq).
+2. **`\Deleted` без `EXPUNGE` (кроме папки «Спам»).** Во «Входящих» и обычных
+   папках воркер письма не удаляет и не перемещает: только `\Seen`. Автоочистка с
+   `EXPUNGE` включена ровно для папки «Спам» (`Spam`/`Спам`/`Junk`/`Bulk` или
+   IMAP-атрибут `\Junk`) и только при `allow_spam_purge: true`: письма старше
+   `spam_cleanup_days` (30 дней) помечаются `\Deleted` и удаляются одним
+   `EXPUNGE`. Для «Входящих» `EXPUNGE` по-прежнему не вызывается: команда
+   удалила бы все помеченные письма в папке, включая чужие.
 3. **DeepSeek Structured Output.** Провайдер поддерживает `json_object`, но не
    `json_schema`, поэтому схема навязывается промптом и проверяется Pydantic.
    Для OpenAI-совместимых провайдеров с `json_schema` переключатель уже

@@ -1119,7 +1119,7 @@ RLS сам отфильтрует выключенные). Аккаунтов н
 | 34 | `test_ai_classify_preview_validation` | пустой `text`, вакансия без названия, `extra` поле → `422` |
 | 35 | `test_openapi_contains_all_endpoints` | `/openapi.json` содержит все пути `/api/v1/*` |
 
-Тесты «слепых зон» (`tests/test_blind_spots.py`, 59 тестов) дополняют контракт границами,
+Тесты «слепых зон» (`tests/test_blind_spots.py`, 61 тест) дополняют контракт границами,
 error paths и безопасностью:
 
 | # | Тест | Что фиксирует контракт |
@@ -1178,17 +1178,21 @@ error paths и безопасностью:
 | 52 | `test_run_worker_isolates_crashed_mailbox` | падение одного ящика не отменяет остальные (`gather(return_exceptions=True)`) |
 | 53 | `test_mail_worker_since_filter_skips_old_archive` | IMAP `UNSEEN SINCE <today - max_age_days>`: письма старше 30 дней не разбираются; имя папки IMAP сохраняется |
 | 54 | `test_mail_worker_never_deletes_or_moves_messages` | `SPAM_VALUABLE`: только `STORE +FLAGS (\Seen)`, без `\Deleted`/`EXPUNGE`/`MOVE`/`COPY`; `\Deleted` — лишь при `allow_move_or_delete=true` |
-| 55 | `test_mail_worker_config_sets_depth_and_forbids_delete` | Боевой конфиг: `max_age_days=30`, `allow_move_or_delete=false` |
+| 55 | `test_mail_worker_config_sets_depth_and_forbids_delete` | Боевой конфиг: `max_age_days=30`, `allow_move_or_delete=false`, `spam_cleanup_days=30`, `allow_spam_purge=true` |
 | 56 | `test_rzhd_window_status_boundaries` | Окно 90 дней (`waiting_window`/`pre_open_burst`/`active_watch`/`expired`) и паритет формул API↔вотчер |
 | 57 | `test_academic_calendar_watcher_multi_university_and_two_legs` | `spbau` активен, `spbstu` выключен до `enabled=true`; два плеча СПб ↔ Елец; HTML/PDF без браузера |
 | 58 | `test_rzhd_rules_crud_endpoints` | `GET/POST/PATCH /api/v1/rzhd/rules`: окно продажи, UPSERT, мягкое отключение, `422/404` |
 | 59 | `test_rzhd_rule_sql_is_parameterized_and_migration_least_privilege` | PATCH только whitelisted-колонки и `$N`; гранты/RLS миграции `003` без `BYPASSRLS` |
+| 60 | `test_mail_worker_inbox_never_purges_old_messages` | «Входящие»: только `UNSEEN SINCE` + `\Seen`; `BEFORE`/`\Deleted`/`EXPUNGE` запрещены даже при `allow_spam_purge=true` |
+| 61 | `test_mail_worker_spam_folder_purges_only_old_messages` | Папка «Спам» (имя или `\Junk`): свежие письма → `SPAM_VALUABLE`, старые (`BEFORE 30 дн`) → `+FLAGS (\Deleted)` + `EXPUNGE`; без `allow_spam_purge` очистки нет |
 
 Факт прогона: `73 passed` (35 TDD + 38 слепых зон), exit code `0` (см. `pytest.ini`, запуск
 `python -m pytest`). После задачи А (`CONTRACT.md` §3) добавлено 14 тестов слепых зон —
 итого `87` (35 TDD + 52 слепых зон). После контура РЖД (`CONTRACT-RZHD.md`) добавлено
 7 тестов слепых зон (SINCE-фильтр и запрет удаления писем, окно 90 дней, мульти-вузовый
 парсер, CRUD `/rzhd/rules`, параметризация SQL и гранты) — итого `94` (35 TDD + 59 слепых зон).
+После уточнения правил почты (автоочистка «Спама» старше 30 дней, «Входящие» не трогаем)
+добавлено 2 теста слепых зон — итого `96` (35 TDD + 61 слепая зона).
 
 Запуск:
 

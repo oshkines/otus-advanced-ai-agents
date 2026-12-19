@@ -63,6 +63,8 @@
       },
       "max_age_days": 30,
       "allow_move_or_delete": false,
+      "spam_cleanup_days": 30,
+      "allow_spam_purge": true,
       "providers": [
         {
           "id": "primary",
