@@ -767,7 +767,12 @@ def test_project_config() -> None:
     """Боевой ``config/orchestrator.json``: ящик Mail.ru, лимиты ИИ, PostgreSQL, секреты."""
     project_config = PROJECT_ROOT / "config" / "orchestrator.json"
     settings = mw.load_settings(project_config)
-    check("config: one config provider", len(settings.providers) == 1)
+    provider_ids = [provider.id for provider in settings.providers]
+    check(
+        "config: three config providers",
+        provider_ids == ["primary", "yandex", "gmail"],
+        provider_ids,
+    )
     check("config: provider id", settings.providers[0].id == "primary")
     check(
         "config: main mailbox",

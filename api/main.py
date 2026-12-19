@@ -125,6 +125,12 @@ IGNORED_SQL: str = (
 )
 WORK_FORMAT_SQL: str = "NULLIF(lower({alias}.raw -> 'api' ->> 'work_format'), '')"
 
+# Мульти-аккаунтная поддержка (CONTRACT.md §3): фильтр по адресу ящика.
+ACCOUNT_EMAIL_MAX_LENGTH: int = 254
+ACCOUNT_EMAIL_PATTERN: str = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+# Длина ``last_error`` в ответе (совпадает с воркером: mail_accounts.last_error).
+MAX_ACCOUNT_ERROR_CHARS: int = 500
+
 DEFAULT_CLASSIFIER_PROMPT: str = (
     "Classify the incoming email into WHITELIST | CRITICAL | VACANCY | SPAM_VALUABLE | SPAM."
 )
@@ -225,6 +231,54 @@ def mask_secrets(text: str) -> str:
     for pattern in _SECRET_PATTERNS:
         masked = pattern.sub("***", masked)
     return masked
+
+
+# Пара «логин:пароль» внутри DSN в тексте ошибки (``scheme://login:secret@host``).
+_DSN_CREDENTIALS_RE: re.Pattern[str] = re.compile(r"(?i)\b(postgres(?:ql)?://)([^\s/@:]+):[^\s/@]*@")
+
+
+def env_secret(name: str | None) -> str:
+    """Значение секрета из окружения по **имени** переменной (``CHANGE_ME`` → не задано).
+
+    Само значение наружу не отдаётся: используется только для вычисления
+    ``has_credentials`` у ящика (CONTRACT.md A-2, R-05).
+    """
+    key = str(name or "").strip()
+    if not key:
+        return ""
+    return clean_secret(str(os.environ.get(key, "")))
+
+
+def has_mail_credentials(password_env_key: str | None, username_env_key: str | None = None) -> bool:
+    """Есть ли у ящика учётные данные в окружении процесса API.
+
+    Пароль обязателен; логин проверяется, только если у ящика задан ключ
+    ``username_env_key`` (без ключа логином служит сам адрес — как в воркере).
+    Возвращается признак, значение переменной не покидает процесс.
+    """
+    if not env_secret(password_env_key):
+        return False
+    if str(username_env_key or "").strip():
+        return bool(env_secret(username_env_key))
+    return True
+
+
+def normalize_account_email(value: str | None) -> str | None:
+    """Нормализует адрес ящика из query-параметра: ``strip`` + lower-case.
+
+    Пустая строка превращается в ``None`` — фильтр по ящику не применяется.
+    """
+    text = str(value or "").strip().lower()
+    return text or None
+
+
+def redact_error_text(value: str | None, limit: int = MAX_ACCOUNT_ERROR_CHARS) -> str | None:
+    """``last_error`` без паролей DSN и секретов, обрезанный до 500 символов."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    masked = mask_secrets(_DSN_CREDENTIALS_RE.sub(r"\1\2:***@", text))
+    return masked[:limit] or None
 
 
 def load_env_file(path: Path, *, override: bool = False) -> int:
@@ -441,6 +495,20 @@ class TagCount(BaseModel):
     count: int
 
 
+class MailAccountSummary(BaseModel):
+    """Разбивка сводки по одному ящику (``mail.by_account``, CONTRACT.md A-5)."""
+
+    account_id: int
+    account_email: str
+    folders_synced: int = 0
+    folders_watched: int = 0
+    folders_skipped: int = 0
+    emails_total: int = 0
+    emails_new: int = 0
+    emails_classified: int = 0
+    last_sync_at: datetime | None = None
+
+
 class MailSummary(BaseModel):
     """Агрегаты канала Email."""
 
@@ -452,6 +520,8 @@ class MailSummary(BaseModel):
     emails_new: int
     emails_classified: int
     last_sync_at: datetime | None
+    # Аддитивное поле (R-02): разбивка по ящикам; старые клиенты его игнорируют.
+    by_account: list[MailAccountSummary] = Field(default_factory=list)
 
 
 class ValuableSpamItem(BaseModel):
@@ -594,6 +664,72 @@ def _with_scan_flag(flags: Sequence[str], scan_mode: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Почтовые ящики (docs/api_spec.md §3.8, CONTRACT.md A-2).
+# ---------------------------------------------------------------------------
+class MailAccountItem(BaseModel):
+    """Ящик из ``mail_accounts`` без секретов.
+
+    ``password_env_key`` / ``username_env_key`` — **имена** переменных окружения
+    (R-01), сами значения не возвращаются и не логируются. ``has_credentials``
+    вычисляется на сервере по окружению процесса API (R-05).
+    """
+
+    id: int
+    email: str
+    label: str = ""
+    imap_host: str
+    imap_port: int
+    is_active: bool
+    last_sync_at: datetime | None = None
+    last_error: str | None = None
+    folders_synced: int = 0
+    password_env_key: str = ""
+    username_env_key: str | None = None
+    has_credentials: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_row(cls, data: Any) -> Any:
+        """Принимает строку БД/фейка: ``env_password_key`` → ``password_env_key``."""
+        if not isinstance(data, Mapping):
+            return data
+        values = dict(data)
+        if "password_env_key" not in values and "env_password_key" in values:
+            values["password_env_key"] = values.get("env_password_key")
+        if values.get("has_credentials") is None:
+            values["has_credentials"] = has_mail_credentials(
+                values.get("password_env_key"), values.get("username_env_key")
+            )
+        return values
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _normalize_email(cls, value: Any) -> Any:
+        """Адрес ящика в ``mail_accounts`` хранится в lower-case — фиксируем это в DTO."""
+        return normalize_account_email(str(value or "")) or ""
+
+    @field_validator("username_env_key", mode="before")
+    @classmethod
+    def _empty_env_key_to_none(cls, value: Any) -> Any:
+        """Пустой ключ логина → ``null`` (логином служит сам адрес)."""
+        text = str(value or "").strip()
+        return text or None
+
+    @field_validator("last_error", mode="before")
+    @classmethod
+    def _clean_last_error(cls, value: Any) -> Any:
+        """``last_error`` обрезается до 500 символов и очищается от секретов."""
+        return redact_error_text(None if value is None else str(value))
+
+
+class MailAccountList(BaseModel):
+    """``GET /api/v1/mail/accounts``: ящики (``ORDER BY id``) и их количество."""
+
+    items: list[MailAccountItem]
+    total: int
+
+
+# ---------------------------------------------------------------------------
 # Почтовые папки (docs/api_spec.md §3.3).
 # ---------------------------------------------------------------------------
 class MailFolder(BaseModel):
@@ -609,6 +745,8 @@ class MailFolder(BaseModel):
     unread_count: int
     message_count: int
     last_synced_at: datetime
+    # Аддитивное поле (R-02): адрес ящика из JOIN mail_accounts; null, если аккаунта нет.
+    account_email: str | None = None
 
 
 class MailFolderPatch(BaseModel):
@@ -673,6 +811,8 @@ class EmailItem(BaseModel):
     error_text: str | None = None
     processed_at: datetime | None = None
     created_at: datetime
+    # Аддитивное поле (R-02): адрес ящика из LEFT JOIN mail_accounts (CONTRACT.md A-4).
+    account_email: str | None = None
 
 
 class EmailList(BaseModel):
@@ -1132,6 +1272,39 @@ SELECT
     (SELECT max(last_sync_at) FROM mail_accounts) AS last_sync_at
 """
 
+SQL_DASHBOARD_MAIL_BY_ACCOUNT: str = """
+SELECT a.id AS account_id,
+       a.email AS account_email,
+       COALESCE(f.folders_synced, 0) AS folders_synced,
+       COALESCE(f.folders_watched, 0) AS folders_watched,
+       COALESCE(f.folders_skipped, 0) AS folders_skipped,
+       COALESCE(e.emails_total, 0) AS emails_total,
+       COALESCE(e.emails_new, 0) AS emails_new,
+       COALESCE(e.emails_classified, 0) AS emails_classified,
+       a.last_sync_at AS last_sync_at
+FROM mail_accounts a
+LEFT JOIN (
+    SELECT f.account_id,
+           count(*) AS folders_synced,
+           count(*) FILTER (WHERE f.is_selectable) AS folders_watched,
+           count(*) FILTER (
+               WHERE EXISTS (SELECT 1 FROM unnest(f.flags) AS flag
+                             WHERE upper(flag) = 'NAV_SCAN:SKIP')
+           ) AS folders_skipped
+    FROM mail_folders f
+    GROUP BY f.account_id
+) f ON f.account_id = a.id
+LEFT JOIN (
+    SELECT em.account_id,
+           count(*) AS emails_total,
+           count(*) FILTER (WHERE em.status = 'new') AS emails_new,
+           count(*) FILTER (WHERE em.status = 'classified') AS emails_classified
+    FROM emails em
+    GROUP BY em.account_id
+) e ON e.account_id = a.id
+ORDER BY a.id
+"""
+
 SQL_DASHBOARD_SPAM_TOTALS: str = """
 SELECT count(*) AS total,
        count(*) FILTER (WHERE created_at >= now() - INTERVAL '7 days') AS last_7_days
@@ -1198,11 +1371,23 @@ SELECT
       WHERE scope = 'global' AND scope_key = 'classifier' LIMIT 1) AS max_tokens
 """
 
-SQL_FOLDER_SELECT: str = """
-SELECT id, account_id, name, raw_name, special_use, is_selectable, flags,
-       unread_count, message_count, last_synced_at
-FROM mail_folders
+SQL_MAIL_ACCOUNT_SELECT: str = """
+SELECT a.id, a.email, a.label, a.imap_host, a.imap_port, a.is_active,
+       a.last_sync_at, a.last_error,
+       a.env_password_key AS password_env_key,
+       a.username_env_key AS username_env_key,
+       (SELECT count(*) FROM mail_folders f WHERE f.account_id = a.id) AS folders_synced
+FROM mail_accounts a
 """
+
+SQL_FOLDER_SELECT: str = """
+SELECT f.id, f.account_id, a.email AS account_email, f.name, f.raw_name, f.special_use,
+       f.is_selectable, f.flags, f.unread_count, f.message_count, f.last_synced_at
+FROM mail_folders f
+LEFT JOIN mail_accounts a ON a.id = f.account_id
+"""
+
+SQL_FOLDER_BY_ID: str = SQL_FOLDER_SELECT + " WHERE f.id = $1"
 
 SQL_FOLDER_LOCK: str = """
 SELECT id, account_id, name, raw_name, special_use, is_selectable, flags,
@@ -1226,9 +1411,10 @@ SELECT e.id, e.account_id, e.folder_id, e.message_id, e.external_id,
        e.category, e.priority, e.summary AS ai_summary,
        e.spam_tag, e.spam_url, e.status, e.is_seen, e.is_deleted,
        e.ai_model, e.error_text, e.processed_at, e.created_at,
-       f.name AS folder_name
+       f.name AS folder_name, a.email AS account_email
 FROM emails e
 LEFT JOIN mail_folders f ON f.id = e.folder_id
+LEFT JOIN mail_accounts a ON a.id = e.account_id
 """
 
 SQL_VACANCY_INSERT: str = """
@@ -1387,14 +1573,23 @@ class DatabaseGateway(Protocol):
     async def fetch_dashboard(self) -> Mapping[str, Any]:
         """Агрегаты Bento-карточек одним пакетом запросов."""
 
+    async def list_mail_accounts(
+        self,
+        *,
+        is_active: bool | None = None,
+        account_email: str | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Ящики (``mail_accounts``) с числом папок; пароль — только имя переменной."""
+
     async def list_folders(
         self,
         *,
         account_id: int | None = None,
         scan_mode: str | None = None,
         is_selectable: bool | None = None,
+        account_email: str | None = None,
     ) -> list[Mapping[str, Any]]:
-        """Снимок папок с вычисленным ``scan_mode``."""
+        """Снимок папок с вычисленным ``scan_mode`` и адресом ящика."""
 
     async def update_folder(
         self,
@@ -1412,8 +1607,9 @@ class DatabaseGateway(Protocol):
         category: str | None = None,
         folder_id: int | None = None,
         status: str | None = None,
+        account_email: str | None = None,
     ) -> list[Mapping[str, Any]]:
-        """Лента писем (``created_at DESC``) с именем папки из JOIN."""
+        """Лента писем (``created_at DESC``) с именем папки и адресом ящика из JOIN."""
 
     async def list_vacancies(
         self,
@@ -1522,6 +1718,7 @@ class AsyncpgGateway:
         """Собирает все агрегаты дашборда пакетом запросов."""
         async with self._translated():
             mail = dict(await self._pool.fetchrow(SQL_DASHBOARD_MAIL) or {})
+            mail_by_account = await self._pool.fetch(SQL_DASHBOARD_MAIL_BY_ACCOUNT)
             spam_totals = dict(await self._pool.fetchrow(SQL_DASHBOARD_SPAM_TOTALS) or {})
             spam_tags = await self._pool.fetch(SQL_DASHBOARD_SPAM_TAGS)
             spam_latest = await self._pool.fetch(SQL_DASHBOARD_SPAM_LATEST)
@@ -1538,6 +1735,20 @@ class AsyncpgGateway:
                 "emails_new": int(mail.get("emails_new") or 0),
                 "emails_classified": int(mail.get("emails_classified") or 0),
                 "last_sync_at": mail.get("last_sync_at"),
+                "by_account": [
+                    {
+                        "account_id": int(row["account_id"]),
+                        "account_email": str(row["account_email"]),
+                        "folders_synced": int(row["folders_synced"] or 0),
+                        "folders_watched": int(row["folders_watched"] or 0),
+                        "folders_skipped": int(row["folders_skipped"] or 0),
+                        "emails_total": int(row["emails_total"] or 0),
+                        "emails_new": int(row["emails_new"] or 0),
+                        "emails_classified": int(row["emails_classified"] or 0),
+                        "last_sync_at": row["last_sync_at"],
+                    }
+                    for row in mail_by_account
+                ],
             },
             "valuable_spam": {
                 "total": int(spam_totals.get("total") or 0),
@@ -1575,6 +1786,35 @@ class AsyncpgGateway:
             },
         }
 
+    # -- почтовые ящики ----------------------------------------------------
+    async def list_mail_accounts(
+        self,
+        *,
+        is_active: bool | None = None,
+        account_email: str | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Ящики с числом папок (``ORDER BY a.id``); RLS отдаёт только активные.
+
+        Пароль в БД не хранится — возвращается **имя** переменной окружения
+        (``password_env_key``), см. CONTRACT.md A-2.
+        """
+        query = SQL_MAIL_ACCOUNT_SELECT
+        clauses: list[str] = []
+        args: list[Any] = []
+        if is_active is not None:
+            args.append(is_active)
+            clauses.append(f"a.is_active = ${len(args)}")
+        email_filter = normalize_account_email(account_email)
+        if email_filter is not None:
+            args.append(email_filter)
+            clauses.append(f"lower(a.email) = ${len(args)}")
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY a.id"
+        async with self._translated():
+            rows = await self._pool.fetch(query, *args)
+        return [dict(row) for row in rows]
+
     # -- почтовые папки ----------------------------------------------------
     async def list_folders(
         self,
@@ -1582,20 +1822,25 @@ class AsyncpgGateway:
         account_id: int | None = None,
         scan_mode: str | None = None,
         is_selectable: bool | None = None,
+        account_email: str | None = None,
     ) -> list[Mapping[str, Any]]:
-        """Папки ящика(ов) с вычисленным ``scan_mode``."""
+        """Папки ящика(ов) с вычисленным ``scan_mode`` и адресом ящика."""
         query = SQL_FOLDER_SELECT
         clauses: list[str] = []
         args: list[Any] = []
         if account_id is not None:
             args.append(account_id)
-            clauses.append(f"account_id = ${len(args)}")
+            clauses.append(f"f.account_id = ${len(args)}")
         if is_selectable is not None:
             args.append(is_selectable)
-            clauses.append(f"is_selectable = ${len(args)}")
+            clauses.append(f"f.is_selectable = ${len(args)}")
+        email_filter = normalize_account_email(account_email)
+        if email_filter is not None:
+            args.append(email_filter)
+            clauses.append(f"lower(a.email) = ${len(args)}")
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
-        query += " ORDER BY account_id, name"
+        query += " ORDER BY f.account_id, f.name"
         async with self._translated():
             rows = await self._pool.fetch(query, *args)
         folders = [_folder_row_to_dict(row) for row in rows]
@@ -1626,12 +1871,15 @@ class AsyncpgGateway:
                         else is_selectable
                     )
                     mode = scan_mode or derive_scan_mode(flags, new_selectable)
-                    updated = await conn.fetchrow(
+                    await conn.fetchrow(
                         SQL_FOLDER_UPDATE,
                         folder_id,
                         _with_scan_flag(flags, mode),
                         new_selectable,
                     )
+                    # Перечитываем папку тем же JOIN'ом, что и список: ответ PATCH
+                    # обязан содержать account_email (CONTRACT.md A-3.3).
+                    updated = await conn.fetchrow(SQL_FOLDER_BY_ID, folder_id)
         return _folder_row_to_dict(updated) if updated is not None else None
 
     # -- лента писем -------------------------------------------------------
@@ -1642,8 +1890,9 @@ class AsyncpgGateway:
         category: str | None = None,
         folder_id: int | None = None,
         status: str | None = None,
+        account_email: str | None = None,
     ) -> list[Mapping[str, Any]]:
-        """Свежие письма первыми; фильтры уходят в SQL, папка — через JOIN."""
+        """Свежие письма первыми; фильтры уходят в SQL, папка и ящик — через JOIN."""
         clauses: list[str] = []
         args: list[Any] = []
         if category is not None:
@@ -1655,6 +1904,10 @@ class AsyncpgGateway:
         if status is not None:
             args.append(status)
             clauses.append(f"e.status = ${len(args)}")
+        email_filter = normalize_account_email(account_email)
+        if email_filter is not None:
+            args.append(email_filter)
+            clauses.append(f"lower(a.email) = ${len(args)}")
         query = SQL_EMAIL_SELECT
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
@@ -2530,6 +2783,20 @@ async def run_folder_sync(
 
 router = APIRouter(prefix=API_PREFIX)
 
+
+def _account_email_query() -> Any:
+    """Query-параметр ``account_email``: валидация адреса + нормализация в lower-case.
+
+    Один и тот же фильтр используется в ``/mail/accounts``, ``/mail/folders`` и
+    ``/emails`` (CONTRACT.md A-2/A-3/A-4): невалидный адрес → ``422``.
+    """
+    return Query(
+        default=None,
+        max_length=ACCOUNT_EMAIL_MAX_LENGTH,
+        pattern=ACCOUNT_EMAIL_PATTERN,
+        description="Фильтр по адресу ящика (нормализуется в lower-case)",
+    )
+
 # Пробы живости/готовности живут в корне (не под /api/v1) и не попадают в OpenAPI:
 # их дёргают Docker HEALTHCHECK и reverse-proxy без API-ключа.
 system_router = APIRouter(tags=["system"], include_in_schema=False)
@@ -2603,7 +2870,11 @@ async def dashboard_summary(
     gateway: DatabaseGateway = Depends(get_gateway),
     settings: ApiSettings = Depends(get_settings),
 ) -> DashboardSummary:
-    """Письма, полезный спам, вакансии, РЖД, лимиты ИИ и здоровье БД — одним ответом."""
+    """Письма, полезный спам, вакансии, РЖД, лимиты ИИ и здоровье БД — одним ответом.
+
+    Счётчики ``mail`` считаются по всем ящикам; разбивка по конкретным ящикам
+    приходит в аддитивном списке ``mail.by_account`` (CONTRACT.md A-5).
+    """
     database = await probe_database(gateway, settings)
     data = await gateway.fetch_dashboard()
     return DashboardSummary(
@@ -2618,24 +2889,65 @@ async def dashboard_summary(
 
 
 # ---------------------------------------------------------------------------
-# Почтовые папки.
+# Почтовые ящики и папки.
 # ---------------------------------------------------------------------------
+@router.get(
+    "/mail/accounts",
+    response_model=MailAccountList,
+    tags=["mail"],
+    summary="Активные ящики без секретов (имя переменной пароля + has_credentials)",
+    responses={503: {"description": "PostgreSQL недоступна (db_unavailable)"}},
+)
+async def list_mail_accounts(
+    is_active: bool | None = Query(
+        default=None, description="Фильтр по активности (по умолчанию RLS отдаёт активные)"
+    ),
+    account_email: str | None = _account_email_query(),
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> MailAccountList:
+    """Список ящиков из ``mail_accounts`` (``ORDER BY id``).
+
+    Пароль не хранится в БД и не возвращается: в ответе только имя переменной
+    окружения (``password_env_key``) и признак ``has_credentials``, который
+    вычисляется на сервере по окружению процесса API.
+    """
+    rows = await gateway.list_mail_accounts(
+        is_active=is_active, account_email=normalize_account_email(account_email)
+    )
+    items = sorted((MailAccountItem.model_validate(row) for row in rows), key=lambda item: item.id)
+    return MailAccountList(items=items, total=len(items))
+
+
 @router.get(
     "/mail/folders",
     response_model=MailFolderList,
     tags=["mail"],
     summary="Снимок папок IMAP с режимом сканирования",
+    responses={503: {"description": "PostgreSQL недоступна (db_unavailable)"}},
 )
 async def list_mail_folders(
     account_id: int | None = Query(default=None, ge=1, description="Фильтр по ящику"),
     scan_mode: ScanMode | None = Query(default=None, description="Режим сканирования"),
     is_selectable: bool | None = Query(default=None, description="Выбранные папки"),
+    account_email: str | None = _account_email_query(),
     gateway: DatabaseGateway = Depends(get_gateway),
 ) -> MailFolderList:
-    """Список папок; ``scan_mode`` вычисляется из токена ``NAV_SCAN:*``."""
-    rows = await gateway.list_folders(
-        account_id=account_id, scan_mode=scan_mode, is_selectable=is_selectable
-    )
+    """Список папок; ``scan_mode`` вычисляется из токена ``NAV_SCAN:*``.
+
+    ``account_email`` сужает выборку до папок одного ящика (комбинируется по ``AND``
+    с ``account_id``/``scan_mode``/``is_selectable``).
+    """
+    email_filter = normalize_account_email(account_email)
+    params: dict[str, Any] = {
+        "account_id": account_id,
+        "scan_mode": scan_mode,
+        "is_selectable": is_selectable,
+    }
+    if email_filter is not None:
+        # Параметр передаётся только когда задан фильтр: старые двойники шлюза
+        # (и старые клиенты) не знают про account_email.
+        params["account_email"] = email_filter
+    rows = await gateway.list_folders(**params)
     items = [MailFolder.model_validate(row) for row in rows]
     return MailFolderList(items=items, total=len(items))
 
@@ -2678,15 +2990,24 @@ async def list_emails(
     status_filter: EmailStatus | None = Query(
         default=None, alias="status", description="Статус обработки письма"
     ),
+    account_email: str | None = _account_email_query(),
     gateway: DatabaseGateway = Depends(get_gateway),
 ) -> EmailList:
-    """Реальные записи ``emails``: тема, отправитель, вердикт ИИ, папка и даты."""
-    rows = await gateway.list_emails(
-        limit=limit,
-        category=category,
-        folder_id=folder_id,
-        status=status_filter,
-    )
+    """Реальные записи ``emails``: тема, отправитель, вердикт ИИ, папка, ящик и даты.
+
+    ``account_email`` фильтрует ленту по адресу ящика (JOIN ``mail_accounts``).
+    """
+    email_filter = normalize_account_email(account_email)
+    params: dict[str, Any] = {
+        "limit": limit,
+        "category": category,
+        "folder_id": folder_id,
+        "status": status_filter,
+    }
+    if email_filter is not None:
+        # См. комментарий в /mail/folders: старые двойники шлюза про фильтр не знают.
+        params["account_email"] = email_filter
+    rows = await gateway.list_emails(**params)
     items = [EmailItem.model_validate(row) for row in rows]
     return EmailList(items=items, total=len(items), limit=limit)
 

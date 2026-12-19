@@ -15,7 +15,12 @@
   `asyncio.gather`, параллельные `POST` одного предложения (идемпотентность);
 * **Эксплуатация** — пробы `/healthz` (без БД) и `/readyz` (`SELECT 1`, 503 при
   отказе PostgreSQL), security-заголовки, отключение `/docs` при
-  `ENV_MODE=production`, опциональная защита `X-API-Key`.
+  `ENV_MODE=production`, опциональная защита `X-API-Key`;
+* **Мульти-аккаунтная почта** (`CONTRACT.md` §3, задача А) — три ящика из
+  `mail_accounts`: `GET /mail/accounts` отдаёт только имена переменных окружения
+  (`password_env_key`), пароль в ответ не попадает; фильтр `account_email` в
+  папках и письмах; разбивка `mail.by_account` в сводке; воркер пропускает ящик
+  без учётных данных и продолжает работать с остальными.
 
 Сеть, БД и LLM не используются: шлюз и модель подменяются фейками из
 `tests/test_api_tdd.py` (сборка приложения — та же `build_app`).
@@ -26,8 +31,12 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
+import io
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +45,17 @@ import pytest
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 TESTS_DIR: Path = Path(__file__).resolve().parent
-for _candidate in (str(PROJECT_ROOT), str(TESTS_DIR)):
+AGENTS_DIR: Path = PROJECT_ROOT / "agents"
+for _candidate in (str(PROJECT_ROOT), str(TESTS_DIR), str(AGENTS_DIR)):
     if _candidate not in sys.path:
         sys.path.insert(0, _candidate)
 
+import mail_worker as mw  # noqa: E402 - импорт после правки sys.path
 from test_api_tdd import (  # noqa: E402 - переиспользуем фейки TDD-набора
     API_PREFIX,
     EMAIL_PAYLOAD,
+    EMAIL_ROW,
+    FOLDER_ROW,
     FakeGateway,
     FakeLlm,
     build_app,
@@ -1240,3 +1253,726 @@ def test_llm_unavailable_log_masks_secrets(capsys: pytest.CaptureFixture[str]) -
     assert api.mask_secrets(f"token={secret_key}") == "***"
     assert api.mask_secrets(f"Bearer {secret_key}") == "***"
 
+
+
+# ---------------------------------------------------------------------------
+# 14. Мульти-аккаунтная поддержка (CONTRACT.md §3, задача А).
+# ---------------------------------------------------------------------------
+MAILBOX_EMAILS: tuple[str, ...] = (
+    "oshkines@mail.ru",
+    "oshkines@yandex.ru",
+    "evgeniy.oshkin@gmail.com",
+)
+# Фиктивные значения ENV_* (реальные секреты в тесты не попадают).
+MAILBOX_ENV: dict[str, str] = {
+    "ENV_MAIL_PRIMARY_USERNAME": "oshkines@mail.ru",
+    "ENV_MAIL_PRIMARY_PASSWORD": "unit-test-primary-password",
+    "ENV_MAIL_YANDEX_USERNAME": "oshkines@yandex.ru",
+    "ENV_MAIL_YANDEX_PASSWORD": "unit-test-yandex-password",
+    "ENV_MAIL_GMAIL_USERNAME": "evgeniy.oshkin@gmail.com",
+    "ENV_MAIL_GMAIL_PASSWORD": "unit-test-gmail-password",
+}
+MAIL_ACCOUNT_ROWS: tuple[dict[str, Any], ...] = (
+    {
+        "id": 1,
+        "email": "oshkines@mail.ru",
+        "label": "Main Mail.ru mailbox",
+        "imap_host": "imap.mail.ru",
+        "imap_port": 993,
+        "is_active": True,
+        "last_sync_at": datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc),
+        "last_error": None,
+        "folders_synced": 19,
+        "password_env_key": "ENV_MAIL_PRIMARY_PASSWORD",
+        "username_env_key": "ENV_MAIL_PRIMARY_USERNAME",
+    },
+    {
+        "id": 2,
+        "email": "oshkines@yandex.ru",
+        "label": "Yandex mailbox",
+        "imap_host": "imap.yandex.ru",
+        "imap_port": 993,
+        "is_active": True,
+        "last_sync_at": datetime(2026, 12, 19, 8, 5, tzinfo=timezone.utc),
+        "last_error": None,
+        "folders_synced": 7,
+        "password_env_key": "ENV_MAIL_YANDEX_PASSWORD",
+        "username_env_key": "ENV_MAIL_YANDEX_USERNAME",
+    },
+    {
+        "id": 3,
+        "email": "evgeniy.oshkin@gmail.com",
+        "label": "Gmail mailbox",
+        "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "is_active": True,
+        "last_sync_at": None,
+        "last_error": "IMAP: connection refused",
+        "folders_synced": 0,
+        "password_env_key": "ENV_MAIL_GMAIL_PASSWORD",
+        "username_env_key": "ENV_MAIL_GMAIL_USERNAME",
+    },
+)
+# Разбивка сводки по ящикам: суммы согласованы с общими счётчиками §4.2.
+BY_ACCOUNT_ROWS: tuple[dict[str, Any], ...] = (
+    {
+        "account_id": 1,
+        "account_email": "oshkines@mail.ru",
+        "folders_synced": 19,
+        "folders_watched": 19,
+        "folders_skipped": 0,
+        "emails_total": 2,
+        "emails_new": 1,
+        "emails_classified": 1,
+        "last_sync_at": datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc),
+    },
+    {
+        "account_id": 2,
+        "account_email": "oshkines@yandex.ru",
+        "folders_synced": 7,
+        "folders_watched": 7,
+        "folders_skipped": 0,
+        "emails_total": 1,
+        "emails_new": 0,
+        "emails_classified": 1,
+        "last_sync_at": datetime(2026, 12, 19, 8, 5, tzinfo=timezone.utc),
+    },
+    {
+        "account_id": 3,
+        "account_email": "evgeniy.oshkin@gmail.com",
+        "folders_synced": 0,
+        "folders_watched": 0,
+        "folders_skipped": 0,
+        "emails_total": 0,
+        "emails_new": 0,
+        "emails_classified": 0,
+        "last_sync_at": None,
+    },
+)
+
+
+def set_mailbox_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
+    """Проставляет фиктивные значения ``ENV_MAIL_*`` для трёх ящиков."""
+    for name, value in {**MAILBOX_ENV, **overrides}.items():
+        monkeypatch.setenv(name, value)
+
+
+class MultiAccountGateway(FakeGateway):
+    """Двойник шлюза с тремя ящиками: ``list_mail_accounts`` и фильтр ``account_email``.
+
+    Повторяет поведение :class:`api.main.AsyncpgGateway` после задачи А:
+    ``account_email`` в папках и письмах, разбивка ``mail.by_account`` в сводке.
+    """
+
+    def __init__(self, *, down: bool = False) -> None:
+        super().__init__(down=down)
+        self.accounts: list[dict[str, Any]] = [dict(row) for row in MAIL_ACCOUNT_ROWS]
+        self.folders = {
+            11: {**FOLDER_ROW, "id": 11, "account_id": 1, "name": "INBOX",
+                 "account_email": MAILBOX_EMAILS[0]},
+            12: {**FOLDER_ROW, "id": 12, "account_id": 2, "name": "INBOX",
+                 "account_email": MAILBOX_EMAILS[1]},
+            13: {**FOLDER_ROW, "id": 13, "account_id": 3, "name": "INBOX",
+                 "account_email": MAILBOX_EMAILS[2]},
+        }
+        self.emails = [
+            {**EMAIL_ROW, "id": 55, "account_id": 1, "status": "classified",
+             "account_email": MAILBOX_EMAILS[0],
+             "created_at": datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc)},
+            {**EMAIL_ROW, "id": 56, "account_id": 1, "status": "new",
+             "account_email": MAILBOX_EMAILS[0],
+             "created_at": datetime(2026, 12, 19, 9, 5, tzinfo=timezone.utc)},
+            {**EMAIL_ROW, "id": 57, "account_id": 2, "status": "classified",
+             "account_email": MAILBOX_EMAILS[1],
+             "created_at": datetime(2026, 12, 19, 9, 10, tzinfo=timezone.utc)},
+        ]
+
+    # -- ящики -------------------------------------------------------------
+    async def list_mail_accounts(
+        self,
+        *,
+        is_active: bool | None = None,
+        account_email: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._log("list_mail_accounts", is_active=is_active, account_email=account_email)
+        rows = [dict(row) for row in self.accounts]
+        if is_active is not None:
+            rows = [row for row in rows if row["is_active"] is is_active]
+        if account_email:
+            rows = [row for row in rows if row["email"] == account_email.lower()]
+        return rows
+
+    # -- папки с фильтром по адресу ящика ---------------------------------
+    async def list_folders(
+        self,
+        *,
+        account_id: int | None = None,
+        scan_mode: str | None = None,
+        is_selectable: bool | None = None,
+        account_email: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._log(
+            "list_folders",
+            account_id=account_id,
+            scan_mode=scan_mode,
+            is_selectable=is_selectable,
+            account_email=account_email,
+        )
+        rows = [dict(row) for row in self.folders.values()]
+        if account_id is not None:
+            rows = [row for row in rows if row["account_id"] == account_id]
+        if scan_mode is not None:
+            rows = [row for row in rows if row["scan_mode"] == scan_mode]
+        if is_selectable is not None:
+            rows = [row for row in rows if row["is_selectable"] is is_selectable]
+        if account_email:
+            rows = [row for row in rows if row["account_email"] == account_email.lower()]
+        return rows
+
+    # -- лента писем с фильтром по адресу ящика ---------------------------
+    async def list_emails(
+        self,
+        *,
+        limit: int,
+        category: str | None = None,
+        folder_id: int | None = None,
+        status: str | None = None,
+        account_email: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._log(
+            "list_emails",
+            limit=limit,
+            category=category,
+            folder_id=folder_id,
+            status=status,
+            account_email=account_email,
+        )
+        rows = [dict(row) for row in self.emails]
+        if category is not None:
+            rows = [row for row in rows if row["category"] == category]
+        if folder_id is not None:
+            rows = [row for row in rows if row["folder_id"] == folder_id]
+        if status is not None:
+            rows = [row for row in rows if row["status"] == status]
+        if account_email:
+            rows = [row for row in rows if row["account_email"] == account_email.lower()]
+        rows.sort(key=lambda row: row["created_at"], reverse=True)
+        return rows[:limit]
+
+    # -- сводка с разбивкой по ящикам --------------------------------------
+    async def fetch_dashboard(self) -> dict[str, Any]:
+        data = await super().fetch_dashboard()
+        mail = dict(data["mail"])
+        mail.update(
+            {
+                "accounts": len(self.accounts),
+                "folders_synced": 26,
+                "folders_watched": 26,
+                "folders_skipped": 0,
+                "emails_total": 3,
+                "emails_new": 1,
+                "emails_classified": 2,
+                "by_account": [dict(row) for row in BY_ACCOUNT_ROWS],
+            }
+        )
+        data["mail"] = mail
+        return data
+
+
+def test_mail_accounts_returns_three_mailboxes_without_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GET /mail/accounts`: 3 ящика, `password_env_key` — имя переменной, пароля нет."""
+    set_mailbox_env(monkeypatch)
+
+    async def scenario() -> None:
+        gateway = MultiAccountGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get(f"{API_PREFIX}/mail/accounts")
+            filtered = await client.get(
+                f"{API_PREFIX}/mail/accounts", params={"account_email": "OSHkines@Yandex.RU"}
+            )
+            invalid = await client.get(
+                f"{API_PREFIX}/mail/accounts", params={"account_email": "not-an-email"}
+            )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["total"] == 3
+        items = body["items"]
+        assert [item["id"] for item in items] == [1, 2, 3], "сортировка ORDER BY id"
+        assert [item["email"] for item in items] == list(MAILBOX_EMAILS)
+        assert [item["password_env_key"] for item in items] == [
+            "ENV_MAIL_PRIMARY_PASSWORD",
+            "ENV_MAIL_YANDEX_PASSWORD",
+            "ENV_MAIL_GMAIL_PASSWORD",
+        ]
+        assert [item["username_env_key"] for item in items] == [
+            "ENV_MAIL_PRIMARY_USERNAME",
+            "ENV_MAIL_YANDEX_USERNAME",
+            "ENV_MAIL_GMAIL_USERNAME",
+        ]
+        assert all(item["has_credentials"] is True for item in items)
+        assert items[0]["folders_synced"] == 19
+        assert items[2]["last_error"] == "IMAP: connection refused"
+        # Значения секретов в ответ не попадают — только имена переменных.
+        for name, value in MAILBOX_ENV.items():
+            if name.endswith("_PASSWORD"):
+                assert value not in response.text, f"значение {name} утекло в ответ"
+        assert "unit-test-" not in response.text
+
+        assert filtered.status_code == 200
+        assert [item["email"] for item in filtered.json()["items"]] == ["oshkines@yandex.ru"]
+        assert gateway.called("list_mail_accounts")[-1]["account_email"] == "oshkines@yandex.ru"
+        assert_json_error(invalid, 422)
+
+    run(scenario)
+
+
+def test_mail_accounts_has_credentials_false_without_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`has_credentials=false`, если переменная не задана или равна `CHANGE_ME`."""
+    set_mailbox_env(monkeypatch)
+
+    async def scenario() -> None:
+        monkeypatch.delenv("ENV_MAIL_YANDEX_PASSWORD", raising=False)
+        monkeypatch.setenv("ENV_MAIL_GMAIL_PASSWORD", "CHANGE_ME")
+        gateway = MultiAccountGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get(f"{API_PREFIX}/mail/accounts")
+
+        assert response.status_code == 200
+        flags = {item["email"]: item["has_credentials"] for item in response.json()["items"]}
+        assert flags["oshkines@mail.ru"] is True
+        assert flags["oshkines@yandex.ru"] is False
+        assert flags["evgeniy.oshkin@gmail.com"] is False
+        assert "CHANGE_ME" not in response.text
+        assert "unit-test-" not in response.text
+
+    run(scenario)
+
+
+def test_mail_accounts_db_unavailable_returns_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Недоступная PostgreSQL → `503 db_unavailable` в едином конверте ошибок."""
+    set_mailbox_env(monkeypatch)
+
+    async def scenario() -> None:
+        gateway = MultiAccountGateway(down=True)
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get(f"{API_PREFIX}/mail/accounts")
+
+        assert_json_error(response, 503)
+        assert error_code(response) == "db_unavailable"
+        assert set(response.json()["detail"]) == {"code", "message"}
+
+    run(scenario)
+
+
+def test_mail_folders_expose_and_filter_account_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Папки отдают `account_email`; фильтр `?account_email=` сужает выборку, мусор → 422."""
+    set_mailbox_env(monkeypatch)
+
+    async def scenario() -> None:
+        gateway = MultiAccountGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            all_folders = await client.get(f"{API_PREFIX}/mail/folders")
+            filtered = await client.get(
+                f"{API_PREFIX}/mail/folders", params={"account_email": "Oshkines@Yandex.RU"}
+            )
+            combined = await client.get(
+                f"{API_PREFIX}/mail/folders",
+                params={"account_email": "oshkines@yandex.ru", "account_id": 1},
+            )
+            invalid = await client.get(
+                f"{API_PREFIX}/mail/folders", params={"account_email": "yandex.ru"}
+            )
+            patched = await client.patch(
+                f"{API_PREFIX}/mail/folders/12", json={"scan_mode": "headers"}
+            )
+
+        assert all_folders.status_code == 200, all_folders.text
+        payload = all_folders.json()
+        assert payload["total"] == 3
+        assert [item["account_email"] for item in payload["items"]] == list(MAILBOX_EMAILS)
+
+        assert filtered.status_code == 200, filtered.text
+        assert [item["account_id"] for item in filtered.json()["items"]] == [2]
+        assert filtered.json()["total"] == 1, "total = число элементов в ответе"
+        assert gateway.called("list_folders")[-1]["account_email"] == "oshkines@yandex.ru"
+
+        assert combined.json()["items"] == [], "фильтры комбинируются по AND"
+        assert_json_error(invalid, 422)
+
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["account_email"] == "oshkines@yandex.ru"
+        assert patched.json()["scan_mode"] == "headers"
+
+    run(scenario)
+
+
+def test_emails_expose_and_filter_account_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Лента писем отдаёт `account_email` и фильтрует по нему (CONTRACT.md A-4)."""
+    set_mailbox_env(monkeypatch)
+
+    async def scenario() -> None:
+        gateway = MultiAccountGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            all_emails = await client.get(f"{API_PREFIX}/emails")
+            filtered = await client.get(
+                f"{API_PREFIX}/emails", params={"account_email": "OSHkines@Mail.RU"}
+            )
+            invalid = await client.get(
+                f"{API_PREFIX}/emails", params={"account_email": "no-at-sign"}
+            )
+
+        assert all_emails.status_code == 200, all_emails.text
+        items = all_emails.json()["items"]
+        assert [item["id"] for item in items] == [57, 56, 55], "created_at DESC"
+        assert all(item["account_email"] in MAILBOX_EMAILS for item in items)
+        assert "account_email" in items[0]
+
+        assert filtered.status_code == 200, filtered.text
+        assert {item["id"] for item in filtered.json()["items"]} == {55, 56}
+        assert gateway.called("list_emails")[-1]["account_email"] == "oshkines@mail.ru"
+        assert_json_error(invalid, 422)
+
+    run(scenario)
+
+
+def test_dashboard_summary_has_by_account_breakdown() -> None:
+    """Сводка содержит `mail.by_account` из 3 элементов; старые поля на месте."""
+
+    async def scenario() -> None:
+        gateway = MultiAccountGateway()
+        app = build_app(gateway=gateway)
+        async with client_for(app) as client:
+            response = await client.get(f"{API_PREFIX}/dashboard/summary")
+
+        assert response.status_code == 200, response.text
+        mail = response.json()["mail"]
+        for field in (
+            "accounts",
+            "folders_synced",
+            "folders_watched",
+            "folders_skipped",
+            "emails_total",
+            "emails_new",
+            "emails_classified",
+            "last_sync_at",
+        ):
+            assert field in mail, f"старое поле {field} пропало из сводки"
+
+        by_account = mail["by_account"]
+        assert [row["account_id"] for row in by_account] == [1, 2, 3], "ORDER BY account_id"
+        assert [row["account_email"] for row in by_account] == list(MAILBOX_EMAILS)
+        assert sum(row["emails_total"] for row in by_account) == mail["emails_total"]
+        assert sum(row["folders_synced"] for row in by_account) == mail["folders_synced"]
+        assert by_account[2]["last_sync_at"] is None
+        assert by_account[2]["emails_total"] == 0, "ящик без писем присутствует с нулями"
+
+    run(scenario)
+
+
+class _DashboardPool:
+    """Минимальный пул asyncpg: пишет выполненные SQL и отдаёт строки разбивки."""
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        self.queries.append(str(query))
+        if _is_by_account_sql(str(query)):
+            return [dict(BY_ACCOUNT_ROWS[0])]
+        return []
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any]:
+        self.queries.append(str(query))
+        return {}
+
+
+def _is_by_account_sql(query: str) -> bool:
+    """SQL разбивки сводки по ящикам: агрегат от ``mail_accounts`` + ``account_email``."""
+    return "FROM mail_accounts a" in query and "AS account_email" in query
+
+
+def test_dashboard_by_account_is_single_sql_aggregate() -> None:
+    """Разбивка по ящикам считается одним SQL-агрегатом, без N+1."""
+
+    async def scenario() -> None:
+        pool = _DashboardPool()
+        gateway = api.AsyncpgGateway(pool)
+        data = await gateway.fetch_dashboard()
+
+        aggregates = [query for query in pool.queries if _is_by_account_sql(query)]
+        assert len(aggregates) == 1, "разбивка по ящикам должна быть одним запросом"
+        assert "GROUP BY f.account_id" in aggregates[0]
+        assert "GROUP BY em.account_id" in aggregates[0]
+        row = data["mail"]["by_account"][0]
+        assert row["account_id"] == 1
+        assert row["account_email"] == "oshkines@mail.ru"
+        assert row["folders_synced"] == 19
+        assert row["emails_total"] == 2
+
+    run(scenario)
+
+
+def test_mail_account_sql_exposes_env_key_names_not_passwords() -> None:
+    """SQL ящиков отдаёт имена переменных окружения, а не значения паролей."""
+    sql = api.SQL_MAIL_ACCOUNT_SELECT
+    assert "env_password_key AS password_env_key" in sql
+    remainder = sql.replace("env_password_key AS password_env_key", "").replace(
+        "username_env_key", ""
+    )
+    assert "password" not in remainder.lower(), "колонок с паролем в ответе быть не должно"
+    assert "FROM mail_accounts a" in sql, "выборка под RLS: только is_active"
+    assert "ORDER BY a.id" in api.SQL_DASHBOARD_MAIL_BY_ACCOUNT
+
+
+def test_list_mail_accounts_sql_is_parameterized() -> None:
+    """Фильтры уходят параметрами ``$N``, ввод не подставляется в текст SQL."""
+    queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    class SelectPool:
+        """Пул asyncpg: запоминает SQL и его аргументы."""
+
+        async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+            queries.append((str(query), args))
+            return []
+
+    async def scenario() -> None:
+        gateway = api.AsyncpgGateway(SelectPool())
+        await gateway.list_mail_accounts(is_active=True, account_email="OSHkines@Mail.RU")
+
+    run(scenario)
+    query, args = queries[0]
+    assert "ORDER BY a.id" in query
+    assert "a.is_active = $1" in query
+    assert "lower(a.email) = $2" in query
+    assert args == (True, "oshkines@mail.ru")
+    assert "oshkines@mail.ru" not in query, "адрес не подставляется в текст SQL"
+
+
+# ---------------------------------------------------------------------------
+# 15. Воркер: мульти-аккаунтный цикл на моках (CONTRACT.md A-1).
+# ---------------------------------------------------------------------------
+def worker_settings() -> Any:
+    """Минимальные настройки воркера: без сети, без ``.env`` и без ключей."""
+    return mw.Settings(
+        config_path=Path("config/orchestrator.json"),
+        enabled=True,
+        ai=mw.AISettings(),
+        core=mw.CoreSettings(),
+        limits=mw.Limits(),
+        reconnect=mw.ReconnectSettings(),
+        providers=(),
+    )
+
+
+def mailbox_accounts() -> list[Any]:
+    """Три активных ящика из ``mail_accounts`` (id 1..3), как их отдаёт RLS."""
+    return [
+        mw.MailAccount(
+            id=1,
+            email="oshkines@mail.ru",
+            imap_host="imap.mail.ru",
+            label="Main Mail.ru mailbox",
+            env_password_key="ENV_MAIL_PRIMARY_PASSWORD",
+            username_env_key="ENV_MAIL_PRIMARY_USERNAME",
+        ),
+        mw.MailAccount(
+            id=2,
+            email="oshkines@yandex.ru",
+            imap_host="imap.yandex.ru",
+            label="Yandex mailbox",
+            env_password_key="ENV_MAIL_YANDEX_PASSWORD",
+            username_env_key="ENV_MAIL_YANDEX_USERNAME",
+        ),
+        mw.MailAccount(
+            id=3,
+            email="evgeniy.oshkin@gmail.com",
+            imap_host="imap.gmail.com",
+            label="Gmail mailbox",
+            env_password_key="ENV_MAIL_GMAIL_PASSWORD",
+            username_env_key="ENV_MAIL_GMAIL_USERNAME",
+        ),
+    ]
+
+
+def test_mail_account_password_is_read_only_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`MailAccount.password` берёт значение из `os.environ`, в `repr`/`str` пароля нет."""
+    set_mailbox_env(monkeypatch)
+    account = mailbox_accounts()[1]
+
+    assert account.password == "unit-test-yandex-password"
+    assert account.username == "oshkines@yandex.ru"
+    assert account.has_credentials is True
+    assert "unit-test-yandex-password" not in repr(account)
+    assert "unit-test-yandex-password" not in str(account)
+
+    provider = account.to_provider()
+    assert provider.password == "unit-test-yandex-password"
+    assert "unit-test-yandex-password" not in repr(provider)
+    assert provider.masked_account == "o***@yandex.ru"
+
+    # Пустое окружение и плейсхолдер CHANGE_ME — «учётных данных нет».
+    monkeypatch.delenv("ENV_MAIL_YANDEX_PASSWORD", raising=False)
+    assert account.password == ""
+    assert account.has_credentials is False
+    assert account.missing_credential_vars == ("ENV_MAIL_YANDEX_PASSWORD",)
+
+    monkeypatch.setenv("ENV_MAIL_YANDEX_PASSWORD", "CHANGE_ME")
+    assert account.password == ""
+    assert account.has_credentials is False
+
+
+def test_worker_skips_mailbox_without_credentials_and_keeps_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ящик без пароля пропускается с маской в stderr, остальные продолжают работу."""
+    set_mailbox_env(monkeypatch)
+    monkeypatch.delenv("ENV_MAIL_YANDEX_PASSWORD", raising=False)
+
+    class AccountGateway:
+        """Шлюз воркера: отдаёт три активных ящика, как RLS-политика."""
+
+        async def fetch_active_accounts(self) -> list[Any]:
+            return mailbox_accounts()
+
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        stream = io.StringIO()
+        with contextlib.redirect_stderr(stream):
+            providers = await mw.resolve_providers(
+                worker_settings(), argparse.Namespace(account=[]), AccountGateway()
+            )
+        result["providers"] = providers
+        result["stderr"] = stream.getvalue()
+
+    run(scenario)
+    providers = result["providers"]
+    diagnostics = result["stderr"]
+
+    assert [provider.account_id for provider in providers] == [1, 3]
+    assert [provider.id for provider in providers] == ["oshkines@mail.ru", "evgeniy.oshkin@gmail.com"]
+    assert all(provider.has_credentials for provider in providers)
+    assert "o***@yandex.ru" in diagnostics, "в диагностике — маска адреса"
+    assert "oshkines@yandex.ru" not in diagnostics, "полный адрес в лог не попадает"
+    assert "ENV_MAIL_YANDEX_PASSWORD" in diagnostics, "указывается имя переменной"
+    assert "unit-test-" not in diagnostics, "значения секретов не логируются"
+
+
+def test_folder_sync_walks_every_account_and_touches_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--sync-folders`: обходит все ящики; ошибка одного не мешает остальным."""
+    set_mailbox_env(monkeypatch)
+    touched: list[tuple[int, str | None]] = []
+
+    class SyncGateway:
+        """Шлюз с одним методом: фиксирует `touch_account` по каждому ящику."""
+
+        async def touch_account(self, account_id: int, *, error: str | None = None) -> None:
+            touched.append((account_id, error))
+
+    class FakeMailboxWorker:
+        """Воркер одного ящика: второй ящик «падает» на IMAP LIST."""
+
+        def __init__(
+            self, settings: Any, provider: Any, *, gateway: Any = None, once: bool = False
+        ) -> None:
+            self.provider = provider
+
+        async def folder_sync(self) -> int:
+            if self.provider.account_id == 2:
+                raise RuntimeError("IMAP LIST timeout")
+            return 5
+
+    monkeypatch.setattr(mw, "MailboxWorker", FakeMailboxWorker)
+    providers = [account.to_provider() for account in mailbox_accounts()]
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        stream = io.StringIO()
+        with contextlib.redirect_stderr(stream):
+            result["code"] = await mw.run_folder_sync(
+                worker_settings(), providers, gateway=SyncGateway()
+            )
+        result["stderr"] = stream.getvalue()
+
+    run(scenario)
+
+    assert result["code"] == mw.EXIT_OK
+    assert "SYNC-FOLDERS: ящиков=3, папок сохранено=10, ошибок=1" in result["stderr"]
+    assert touched == [(2, "RuntimeError: IMAP LIST timeout")], "статус пишется по каждому ящику"
+
+
+def test_touch_account_sanitizes_error_text() -> None:
+    """`last_error` не содержит пароля DSN и обрезается до 500 символов."""
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class ExecutePool:
+        """Пул asyncpg: запоминает выполненный UPDATE и его аргументы."""
+
+        async def execute(self, query: str, *args: Any) -> str:
+            executed.append((str(query), args))
+            return "UPDATE 1"
+
+    async def scenario() -> None:
+        gateway = mw.AsyncpgGateway(ExecutePool())
+        await gateway.touch_account(
+            3,
+            error=(
+                "connect failed: postgresql://navigator_worker:unit-test-dsn@127.0.0.1:5432/db "
+                f"token=unit-test-token {'x' * 600}"
+            ),
+        )
+
+    run(scenario)
+    assert len(executed) == 1
+    account_id, message = executed[0][1]
+    assert account_id == 3
+    assert message is not None
+    assert len(message) <= 500, "last_error обрезается до 500 символов"
+    assert "unit-test-dsn" not in message, "пароль DSN не попадает в last_error"
+    assert "unit-test-token" not in message, "токен не попадает в last_error"
+    assert "navigator_worker:***@" in message
+
+
+def test_run_worker_isolates_crashed_mailbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Падение одного ящика не отменяет остальные (`gather(return_exceptions=True)`)."""
+
+    class FakeMailboxWorker:
+        """Воркер одного ящика: третий ящик не может залогиниться."""
+
+        def __init__(self, settings: Any, provider: Any, **kwargs: Any) -> None:
+            self.provider = provider
+
+        async def run(self) -> None:
+            if self.provider.account_id == 3:
+                raise RuntimeError("IMAP login failed")
+
+    monkeypatch.setattr(mw, "MailboxWorker", FakeMailboxWorker)
+    providers = [account.to_provider() for account in mailbox_accounts()]
+    result: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        stream = io.StringIO()
+        with contextlib.redirect_stderr(stream):
+            result["code"] = await mw.run_worker(worker_settings(), providers, once=True)
+        result["stderr"] = stream.getvalue()
+
+    run(scenario)
+
+    assert result["code"] == mw.EXIT_RUNTIME_ERROR, "частичный сбой в --once даёт код 1"
+    assert "e***@gmail.com" in result["stderr"], "в логе — маска адреса"
+    assert "evgeniy.oshkin@gmail.com" not in result["stderr"], "полный адрес в лог не попадает"
+    assert "RuntimeError" in result["stderr"], "причина сбоя логируется"
