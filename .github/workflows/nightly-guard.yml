@@ -3,7 +3,10 @@
 # Триггеры: расписание 02:00 UTC (cron '0 2 * * *') и ручной запуск (workflow_dispatch).
 # Что делает:
 #   1. Kill Switch: наличие `.agent-stop` в корне останавливает прогон (дальнейшие шаги
-#      не выполняются, причина попадает в отчёт и `GITHUB_STEP_SUMMARY`);
+#      не выполняются, причина попадает в отчёт и `GITHUB_STEP_SUMMARY`).
+#      Проверка живёт ВНУТРИ первого шага (`id: killswitch`, выход `stopped`), а не в
+#      `jobs.<id>.if`: джоб обязан стартовать всегда, иначе GitHub завершает прогон
+#      ошибкой «No jobs were run»;
 #   2. Drift-проверка: `docs/api_spec.md` и `CONTRACT.md` против ручек FastAPI
 #      (`api.main:app`) — код, не описанный в спецификации, роняет прогон;
 #   3. Backend: `ruff check api/ agents/ tests/` + `pytest -q -p no:cacheprovider`;
@@ -33,20 +36,22 @@ jobs:
     name: Nightly guard (kill-switch, docs drift, ruff, pytest, node --test)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Контекст `runner` (runner.temp) недоступен в env уровня job — только в env шага,
+    # поэтому REPORT_PATH объявляется в env тех шагов, которые пишут отчёт.
     env:
       NEXT_TELEMETRY_DISABLED: "1"
-      REPORT_PATH: ${{ runner.temp }}/nightly-report.md
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       # 1. Kill Switch: файл .agent-stop в корне — немедленная остановка фонового агента.
+      #    Джоб стартует всегда; остановка выполняется выходом `stopped=true`.
       - name: Kill-switch check (.agent-stop)
-        id: kill
+        id: killswitch
         run: |
           if [ -f .agent-stop ]; then
             echo "::warning::Обнаружен .agent-stop — фоновый агент остановлен, проверки пропущены"
-            echo "stop=true" >> "$GITHUB_OUTPUT"
+            echo "stopped=true" >> "$GITHUB_OUTPUT"
             {
               echo "## Kill Switch: ОСТАНОВЛЕНО"
               echo
@@ -57,12 +62,12 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "stop=false" >> "$GITHUB_OUTPUT"
+            echo "stopped=false" >> "$GITHUB_OUTPUT"
             echo "Kill Switch: .agent-stop не найден — прогон разрешён" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Setup Python 3.12
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -70,7 +75,7 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Install Python dependencies
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest ruff
@@ -78,7 +83,9 @@ jobs:
       # 2. Дрейф документации: ручки FastAPI <-> docs/api_spec.md и CONTRACT.md.
       - name: Docs <-> code drift (api_spec.md, CONTRACT.md)
         id: drift
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
+        env:
+          REPORT_PATH: ${{ runner.temp }}/nightly-report.md
         run: |
           python - <<'PY'
           import os
@@ -165,16 +172,16 @@ jobs:
 
       # 3. Backend-гейт: линт/SAST и unit-тесты (без e2e, без сети и секретов).
       - name: Lint + SAST (ruff)
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         run: ruff check api/ agents/ tests/
 
       - name: Unit tests (pytest)
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         run: pytest -q -p no:cacheprovider
 
       # 4. Frontend-гейт: unit-тесты слоя безопасности и ящиков (встроенный node --test).
       - name: Setup Node.js 20
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -182,20 +189,22 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install web dependencies (lockfile)
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         working-directory: web
         run: npm ci --no-audit --no-fund
 
       - name: Web unit tests (node --test)
-        if: steps.kill.outputs.stop != 'true'
+        if: steps.killswitch.outputs.stopped != 'true'
         working-directory: web
         run: node --test tests/*.test.mjs
 
       # 5. Отчёт и шаблон запуска фонового агента (выполняется всегда, даже при остановке).
       - name: Report and background agent template
         if: always()
+        env:
+          REPORT_PATH: ${{ runner.temp }}/nightly-report.md
         run: |
-          STOPPED="${{ steps.kill.outputs.stop }}"
+          STOPPED="${{ steps.killswitch.outputs.stopped }}"
           STOPPED="${STOPPED:-false}"
           {
             echo "# Nightly Guard report — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -230,3 +239,4 @@ jobs:
           name: nightly-report
           path: ${{ runner.temp }}/nightly-report.md
           retention-days: 14
+          if-no-files-found: warn
