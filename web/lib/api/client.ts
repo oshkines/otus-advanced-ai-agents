@@ -30,9 +30,13 @@ import type {
   MailFolderList,
   MailFolderPatchPayload,
   MailFolderSyncResult,
+  RzhdCreateRuleRequest,
+  RzhdPatchRuleRequest,
   RzhdTicket,
   RzhdTicketCreatePayload,
   RzhdTicketList,
+  RzhdWatchRule,
+  RzhdWatchRuleList,
   ScanMode,
   Vacancy,
   VacancyCreatePayload,
@@ -575,6 +579,80 @@ export function createRzhdTicket(
     body: payload,
     timeoutMs,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Правила мониторинга РЖД (90-дневное окно продаж, CONTRACT-RZHD.md §6).
+// ---------------------------------------------------------------------------
+export interface RzhdRulesQuery {
+  /** Фильтр по источнику (`spbau`, `spbstu`, `manual`; `^[a-z0-9_-]+$`). */
+  readonly sourceId?: string;
+  /** Только активные (`true`) или отключённые (`false`) правила. */
+  readonly isActive?: boolean;
+}
+
+/**
+ * `GET /api/v1/rzhd/rules` — правила мониторинга с расчётом окна продажи.
+ *
+ * Ручка новая (CONTRACT-RZHD.md §6): на старом API вернётся `404` обычным
+ * `ApiResult` (`ok: false`), и страница `/rzhd` покажет graceful fallback,
+ * а не 500. Ключ `API_ACCESS_KEY` подставляет серверный прокси/Server Component.
+ */
+export function fetchRzhdRules(
+  query: RzhdRulesQuery = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<ApiResult<RzhdWatchRuleList>> {
+  const params = new URLSearchParams();
+  const sourceId = query.sourceId?.trim() ?? "";
+  if (sourceId.length > 0) {
+    params.set("source_id", sourceId);
+  }
+  if (query.isActive !== undefined) {
+    params.set("is_active", String(query.isActive));
+  }
+  return request<RzhdWatchRuleList>(withQuery(`${API_PREFIX}/rzhd/rules`, params), { timeoutMs });
+}
+
+/**
+ * `POST /api/v1/rzhd/rules` — ручное добавление целевой даты.
+ * Бэкенд делает UPSERT по `(source_id, from_station, to_station, target_date)`:
+ * `201` — создано, `200` — обновлено (оба приходят как `ok: true`).
+ */
+export function createRzhdRule(
+  payload: RzhdCreateRuleRequest,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<ApiResult<RzhdWatchRule>> {
+  return request<RzhdWatchRule>(`${API_PREFIX}/rzhd/rules`, {
+    method: "POST",
+    body: payload,
+    timeoutMs,
+  });
+}
+
+/** `PATCH /api/v1/rzhd/rules/{id}` — параметры наблюдения (`extra="forbid"`). */
+export function patchRzhdRule(
+  ruleId: number,
+  payload: RzhdPatchRuleRequest,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<ApiResult<RzhdWatchRule>> {
+  return request<RzhdWatchRule>(`${API_PREFIX}/rzhd/rules/${ruleId}`, {
+    method: "PATCH",
+    body: payload,
+    timeoutMs,
+  });
+}
+
+/**
+ * Включение/отключение правила (`PATCH /api/v1/rzhd/rules/{id}` c `is_active`).
+ * Физического `DELETE` нет: роль `navigator_worker` без права удаления,
+ * правило возвращается в работу тем же переключателем.
+ */
+export function toggleRzhdRule(
+  ruleId: number,
+  isActive: boolean,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<ApiResult<RzhdWatchRule>> {
+  return patchRzhdRule(ruleId, { is_active: isActive }, timeoutMs);
 }
 
 // ---------------------------------------------------------------------------
