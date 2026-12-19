@@ -359,6 +359,98 @@ export interface RzhdTicketList {
   readonly total: number;
 }
 
+/**
+ * §3.9 — статус 90-дневного окна продаж РЖД (`CONTRACT-RZHD.md` §4).
+ *
+ * `expired` — поездка прошла; `waiting_window` — до открытия продаж > 3 дней;
+ * `pre_open_burst` — продажа откроется в ближайшие 1..3 дня;
+ * `active_watch` — продажа открыта, ловим места.
+ */
+export type RzhdWindowStatus =
+  | "waiting_window"
+  | "pre_open_burst"
+  | "active_watch"
+  | "expired";
+
+/**
+ * §3.9 — правило мониторинга РЖД (`rzhd_watch_rules`) + расчёт окна продажи.
+ *
+ * `sales_open_date = target_date - days_before_open` (по умолчанию 90 дней),
+ * `days_until_open = sales_open_date - today` (может быть отрицательным),
+ * `window_status` — производная от этих дат (`agents/rzhd_watcher.py:compute_window`).
+ */
+export interface RzhdWatchRule {
+  readonly id: number;
+  /** `spbau` | `spbstu` | `manual` | ... (`^[a-z0-9_-]+$`). */
+  readonly source_id: string;
+  /** «Алфёровский университет (СПбАУ)». */
+  readonly university_name: string;
+  /** «Сын (СПбАУ)», «Дочка (СПбПУ)» — метка пассажира. */
+  readonly student_label: string;
+  readonly label: string;
+  readonly from_station: string;
+  readonly to_station: string;
+  /** Дата поездки ISO `YYYY-MM-DD`. */
+  readonly target_date: string;
+  readonly days_before_open: number;
+  readonly car_types: readonly CarType[];
+  readonly max_price_rub: number | null;
+  readonly academic_period: string | null;
+  readonly is_active: boolean;
+  readonly last_checked_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  /** Дата открытия продажи ISO `YYYY-MM-DD` (`target_date - days_before_open`). */
+  readonly sales_open_date: string;
+  /** `sales_open_date - today`; отрицательное значение — продажа уже открыта. */
+  readonly days_until_open: number;
+  readonly window_status: RzhdWindowStatus;
+}
+
+/** §3.9 — `GET /api/v1/rzhd/rules`: сортировка `target_date ASC, id ASC`. */
+export interface RzhdWatchRuleList {
+  readonly items: readonly RzhdWatchRule[];
+  readonly total: number;
+}
+
+/**
+ * §3.9 / §4.17 — тело `POST /api/v1/rzhd/rules` (Pydantic `RzhdRuleCreate`,
+ * `extra="forbid"`). Бэкенд делает UPSERT по ключу
+ * `(source_id, from_station, to_station, target_date)`.
+ */
+export interface RzhdCreateRuleRequest {
+  readonly source_id?: string;
+  readonly university_name?: string;
+  readonly student_label?: string;
+  readonly label?: string;
+  readonly from_station: string;
+  readonly to_station: string;
+  /** Дата поездки ISO `YYYY-MM-DD`. */
+  readonly target_date: string;
+  readonly days_before_open?: number;
+  readonly car_types?: readonly CarType[];
+  readonly max_price_rub?: number | null;
+  readonly academic_period?: string | null;
+  readonly is_active?: boolean;
+}
+
+/**
+ * §3.9 / §4.18 — тело `PATCH /api/v1/rzhd/rules/{id}` (Pydantic `RzhdRulePatch`,
+ * `extra="forbid"`, хотя бы одно поле). Физического `DELETE` нет: правило
+ * отключается флагом `is_active`.
+ */
+export interface RzhdPatchRuleRequest {
+  readonly is_active?: boolean;
+  readonly days_before_open?: number;
+  readonly car_types?: readonly CarType[];
+  readonly max_price_rub?: number | null;
+  readonly label?: string;
+  readonly student_label?: string;
+  readonly university_name?: string;
+  readonly academic_period?: string | null;
+  readonly target_date?: string;
+}
+
 /** §3.6 — вердикт модели (5 полей контракта + вычисленный `priority`). */
 export interface AiClassification {
   readonly category: AiCategory;

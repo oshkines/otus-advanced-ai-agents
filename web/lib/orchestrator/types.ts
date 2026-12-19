@@ -34,6 +34,31 @@ export interface WorkerConfig {
   readonly stdout_format: string;
   readonly env_required: readonly string[];
   readonly args: readonly string[];
+  /**
+   * Источники учебных графиков вузов (`workers[rzhd_watcher].academic_sources`,
+   * CONTRACT-RZHD.md §3). Парсер `schema.ts` извлекает их из конфига и отдаёт
+   * карточке «Учебные графики вузов» на `/rzhd`; пустой массив — секции нет.
+   */
+  readonly academic_sources: readonly AcademicSourceConfig[];
+}
+
+/**
+ * Один вуз-источник учебного графика (`academic_sources.<id>`).
+ * Кириллица в конфиге хранится JSON-экранированием и декодируется `JSON.parse`.
+ */
+export interface AcademicSourceConfig {
+  /** Уникальный идентификатор источника (`^[a-z0-9_-]+$`), например `spbau`. */
+  readonly source_id: string;
+  /** `true` — вуз участвует в обходе; `false` — шаблон/резерв на следующий год. */
+  readonly enabled: boolean;
+  readonly university_name: string;
+  readonly student_label: string;
+  readonly urls: readonly string[];
+  readonly from_station: string;
+  readonly to_station: string;
+  readonly days_before_open: number;
+  readonly car_types: readonly string[];
+  readonly max_price_rub: number | null;
 }
 
 export interface StorageSqliteConfig {

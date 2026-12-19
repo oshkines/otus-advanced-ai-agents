@@ -139,6 +139,25 @@ TICKET_ROW: dict[str, Any] = {
     "updated_at": datetime(2026, 11, 21, 7, 0, tzinfo=timezone.utc),
 }
 
+RULE_ROW: dict[str, Any] = {
+    "id": 3,
+    "source_id": "spbau",
+    "university_name": "Алфёровский университет (СПбАУ)",
+    "student_label": "Сын (СПбАУ)",
+    "label": "Зимние каникулы: Санкт-Петербург -> Елец",
+    "from_station": "Санкт-Петербург",
+    "to_station": "Елец",
+    "target_date": date(2027, 1, 9),
+    "days_before_open": 90,
+    "car_types": ["coupe", "platzkart", "sv"],
+    "max_price_rub": None,
+    "academic_period": "Зимние каникулы",
+    "is_active": True,
+    "last_checked_at": None,
+    "created_at": NOW,
+    "updated_at": NOW,
+}
+
 INSTRUCTION_ROW: dict[str, Any] = {
     "model": "deepseek-chat",
     "fallback_model": "deepseek-reasoner",
@@ -161,6 +180,8 @@ class FakeGateway:
         self.emails: list[dict[str, Any]] = [dict(EMAIL_ROW), dict(SPAM_EMAIL_ROW)]
         self.vacancies: dict[int, dict[str, Any]] = {VACANCY_ROW["id"]: dict(VACANCY_ROW)}
         self.tickets: dict[int, dict[str, Any]] = {TICKET_ROW["id"]: dict(TICKET_ROW)}
+        self.rules: dict[int, dict[str, Any]] = {RULE_ROW["id"]: dict(RULE_ROW)}
+        self._next_rule_id = 4
         self.instruction: dict[str, Any] | None = dict(INSTRUCTION_ROW)
         self.account_ids: list[int] = [1]
         self.saved_emails: list[dict[str, Any]] = []
@@ -468,6 +489,69 @@ class FakeGateway:
         }
         self.tickets[ticket_id] = row
         return dict(row), True
+
+    # -- правила мониторинга РЖД -------------------------------------------
+    async def list_rules(
+        self,
+        *,
+        source_id: str | None = None,
+        is_active: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        self._log("list_rules", source_id=source_id, is_active=is_active)
+        rows = [dict(row) for row in self.rules.values()]
+        if source_id is not None:
+            rows = [row for row in rows if row["source_id"] == source_id]
+        if is_active is not None:
+            rows = [row for row in rows if row["is_active"] is is_active]
+        rows.sort(key=lambda row: (row["target_date"], row["id"]))
+        return rows
+
+    async def create_rule(
+        self, record: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        self._log("create_rule", **dict(record))
+        target = record["target_date"]
+        if isinstance(target, str):
+            target = date.fromisoformat(target)
+        for row in self.rules.values():
+            if (
+                row["source_id"] == record["source_id"]
+                and row["from_station"] == record["from_station"]
+                and row["to_station"] == record["to_station"]
+                and row["target_date"] == target
+            ):
+                merged = {
+                    **row,
+                    **dict(record),
+                    "target_date": target,
+                    "id": row["id"],
+                    "updated_at": NOW,
+                }
+                self.rules[row["id"]] = merged
+                return dict(merged), False
+        rule_id = self._next_rule_id
+        self._next_rule_id += 1
+        row = {
+            **RULE_ROW,
+            **dict(record),
+            "target_date": target,
+            "id": rule_id,
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+        self.rules[rule_id] = row
+        return dict(row), True
+
+    async def update_rule(
+        self, rule_id: int, changes: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        self._log("update_rule", rule_id=rule_id, **dict(changes))
+        row = self.rules.get(rule_id)
+        if row is None:
+            return None
+        merged = {**row, **dict(changes), "updated_at": NOW}
+        self.rules[rule_id] = merged
+        return dict(merged)
 
     # -- ИИ: конфиг из ai_instructions и запись результата ------------------
     async def fetch_ai_instruction(self, scope_key: str) -> dict[str, Any] | None:
@@ -1418,6 +1502,8 @@ def test_openapi_contains_all_endpoints() -> None:
             f"{API_PREFIX}/vacancies",
             f"{API_PREFIX}/vacancies/{{vacancy_id}}",
             f"{API_PREFIX}/rzhd/tickets",
+            f"{API_PREFIX}/rzhd/rules",
+            f"{API_PREFIX}/rzhd/rules/{{rule_id}}",
             f"{API_PREFIX}/ai/classify-preview",
         }
         assert expected <= paths, f"missing: {expected - paths}"

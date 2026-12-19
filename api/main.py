@@ -56,7 +56,8 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
@@ -1063,6 +1064,209 @@ class RzhdTicketList(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Правила мониторинга РЖД (CONTRACT-RZHD.md §4, docs/api_spec.md §3.9).
+# ---------------------------------------------------------------------------
+RzhdWindowStatus = Literal["waiting_window", "pre_open_burst", "active_watch", "expired"]
+RZHD_PRE_OPEN_BURST_DAYS: int = 3
+RZHD_DEFAULT_DAYS_BEFORE_OPEN: int = 90
+RZHD_SOURCE_ID_PATTERN: str = r"^[a-z0-9_-]+$"
+
+
+def rzhd_sales_open_date(
+    target_date: date, days_before_open: int = RZHD_DEFAULT_DAYS_BEFORE_OPEN
+) -> date:
+    """Дата открытия продажи РЖД: ``target_date - days_before_open`` (90 дней)."""
+    return target_date - timedelta(days=max(1, int(days_before_open)))
+
+
+def rzhd_window_status(
+    target_date: date,
+    days_before_open: int = RZHD_DEFAULT_DAYS_BEFORE_OPEN,
+    *,
+    today: date | None = None,
+) -> RzhdWindowStatus:
+    """Статус окна продажи (идентично ``agents/rzhd_watcher.compute_window``).
+
+    ``expired`` (поездка прошла) -> ``waiting_window`` (>3 дн. до открытия) ->
+    ``pre_open_burst`` (1..3 дня до открытия) -> ``active_watch`` (продажа открыта).
+    """
+    current = today or date.today()
+    if target_date < current:
+        return "expired"
+    days_until_open = (rzhd_sales_open_date(target_date, days_before_open) - current).days
+    if days_until_open > RZHD_PRE_OPEN_BURST_DAYS:
+        return "waiting_window"
+    if days_until_open > 0:
+        return "pre_open_burst"
+    return "active_watch"
+
+
+class RzhdRule(BaseModel):
+    """Правило мониторинга РЖД (``rzhd_watch_rules``) + расчёт окна продажи."""
+
+    id: int
+    source_id: str
+    university_name: str = ""
+    student_label: str = ""
+    label: str = ""
+    from_station: str
+    to_station: str
+    target_date: date
+    days_before_open: int = RZHD_DEFAULT_DAYS_BEFORE_OPEN
+    car_types: list[CarType]
+    max_price_rub: float | None = None
+    academic_period: str | None = None
+    is_active: bool = True
+    last_checked_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    sales_open_date: date
+    days_until_open: int
+    window_status: RzhdWindowStatus
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_window(cls, value: Any) -> Any:
+        """Досчитывает ``sales_open_date``/``days_until_open``/``window_status``.
+
+        Шлюз возвращает колонки ``rzhd_watch_rules``; окно продажи — производная
+        от ``target_date - days_before_open`` и вычисляется здесь (единая точка
+        правды для API и ``agents/rzhd_watcher.py``).
+        """
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        target = data.get("target_date")
+        days = data.get("days_before_open", RZHD_DEFAULT_DAYS_BEFORE_OPEN)
+        if isinstance(days, str) and days.isdigit():
+            days = int(days)
+        if isinstance(target, str):
+            try:
+                target = date.fromisoformat(target)
+            except ValueError:
+                return data
+        if isinstance(target, date) and isinstance(days, int):
+            opened = rzhd_sales_open_date(target, days)
+            data.setdefault("sales_open_date", opened)
+            data.setdefault("days_until_open", (opened - date.today()).days)
+            data.setdefault("window_status", rzhd_window_status(target, days))
+        return data
+
+
+class RzhdRuleCreate(BaseModel):
+    """POST правила: ручное добавление даты поездки (UPSERT по ключу правила)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(
+        default="manual", min_length=1, max_length=64, pattern=RZHD_SOURCE_ID_PATTERN
+    )
+    university_name: str = Field(default="", max_length=200)
+    student_label: str = Field(default="", max_length=120)
+    label: str = Field(default="", max_length=200)
+    from_station: str = Field(min_length=1, max_length=120)
+    to_station: str = Field(min_length=1, max_length=120)
+    target_date: date
+    days_before_open: int = Field(default=RZHD_DEFAULT_DAYS_BEFORE_OPEN, ge=1, le=365)
+    car_types: list[CarType] = Field(default_factory=lambda: ["coupe", "platzkart", "sv"])
+    max_price_rub: float | None = Field(default=None, ge=0)
+    academic_period: str | None = Field(default=None, max_length=120)
+    is_active: bool = True
+
+    @field_validator("from_station", "to_station")
+    @classmethod
+    def _check_station(cls, value: str, info: ValidationInfo) -> str:
+        """Станция не может быть пустой или из одних пробелов."""
+        return _require_non_blank(value, str(info.field_name))
+
+    @field_validator("car_types")
+    @classmethod
+    def _check_car_types(cls, value: list[CarType]) -> list[CarType]:
+        """Список типов вагонов не пуст, без дублей."""
+        unique = list(dict.fromkeys(value))
+        if not unique:
+            raise ValueError("car_types не может быть пустым")
+        return unique
+
+    @model_validator(mode="after")
+    def _check_route(self) -> "RzhdRuleCreate":
+        """Станции отправления и назначения должны различаться."""
+        if self.from_station.strip().lower() == self.to_station.strip().lower():
+            raise ValueError("from_station и to_station не должны совпадать")
+        return self
+
+    def to_record(self) -> dict[str, Any]:
+        """Поля строки ``rzhd_watch_rules`` (ровно то, что ждёт SQL)."""
+        return {
+            "source_id": self.source_id,
+            "university_name": self.university_name,
+            "student_label": self.student_label,
+            "label": self.label,
+            "from_station": self.from_station,
+            "to_station": self.to_station,
+            "target_date": self.target_date,
+            "days_before_open": self.days_before_open,
+            "car_types": list(self.car_types),
+            "max_price_rub": self.max_price_rub,
+            "academic_period": self.academic_period,
+            "is_active": self.is_active,
+        }
+
+
+class RzhdRulePatch(BaseModel):
+    """PATCH правила: включение/отключение даты и параметры наблюдения."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool | None = None
+    days_before_open: int | None = Field(default=None, ge=1, le=365)
+    car_types: list[CarType] | None = None
+    max_price_rub: float | None = Field(default=None, ge=0)
+    label: str | None = Field(default=None, max_length=200)
+    student_label: str | None = Field(default=None, max_length=120)
+    university_name: str | None = Field(default=None, max_length=200)
+    academic_period: str | None = Field(default=None, max_length=120)
+    target_date: date | None = None
+
+    @field_validator("car_types")
+    @classmethod
+    def _check_car_types(cls, value: list[CarType] | None) -> list[CarType] | None:
+        """Пустой список вагонов запрещён; дубли убираются."""
+        if value is None:
+            return None
+        unique = list(dict.fromkeys(value))
+        if not unique:
+            raise ValueError("car_types не может быть пустым")
+        return unique
+
+    @model_validator(mode="after")
+    def _require_change(self) -> "RzhdRulePatch":
+        """Пустое тело — ошибка клиента, а не «ничего не делать»."""
+        _require_any_field(
+            self,
+            (
+                "is_active",
+                "days_before_open",
+                "car_types",
+                "max_price_rub",
+                "label",
+                "student_label",
+                "university_name",
+                "academic_period",
+                "target_date",
+            ),
+        )
+        return self
+
+
+class RzhdRuleList(BaseModel):
+    """Список правил мониторинга РЖД."""
+
+    items: list[RzhdRule]
+    total: int
+
+
+# ---------------------------------------------------------------------------
 # AI-классификация: строгий Structured Output (docs/api_spec.md §3.6, §5).
 # ---------------------------------------------------------------------------
 def normalize_whitespace(text: str) -> str:
@@ -1490,6 +1694,51 @@ SELECT id, direction_from, direction_to, travel_date, train_number, car_type,
 FROM rzhd_tickets
 """
 
+SQL_RULE_SELECT: str = """
+SELECT id, source_id, university_name, student_label, label,
+       from_station, to_station, target_date, days_before_open,
+       car_types, max_price_rub, academic_period, is_active,
+       last_checked_at, created_at, updated_at
+FROM rzhd_watch_rules
+"""
+
+SQL_RULE_BY_ID: str = SQL_RULE_SELECT + " WHERE id = $1"
+
+SQL_RULE_INSERT: str = """
+INSERT INTO rzhd_watch_rules (
+    source_id, university_name, student_label, label, from_station, to_station,
+    target_date, days_before_open, car_types, max_price_rub, academic_period,
+    is_active
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10, $11, $12)
+ON CONFLICT (source_id, from_station, to_station, target_date) DO NOTHING
+RETURNING id
+"""
+
+SQL_RULE_UPDATE_BY_KEY: str = """
+UPDATE rzhd_watch_rules
+SET university_name = $2, student_label = $3, label = $4,
+    days_before_open = $8, car_types = $9::text[], max_price_rub = $10,
+    academic_period = $11, is_active = $12
+WHERE source_id = $1 AND from_station = $5 AND to_station = $6
+  AND target_date = $7
+RETURNING id
+"""
+
+# Разрешённые к PATCH колонки rzhd_watch_rules: имена берутся только из этого
+# словаря (не из ввода пользователя), значения уходят параметрами $N.
+RULE_PATCH_COLUMNS: Mapping[str, str] = {
+    "is_active": "is_active",
+    "days_before_open": "days_before_open",
+    "car_types": "car_types",
+    "max_price_rub": "max_price_rub",
+    "label": "label",
+    "student_label": "student_label",
+    "university_name": "university_name",
+    "academic_period": "academic_period",
+    "target_date": "target_date",
+}
+
 SQL_AI_INSTRUCTION: str = """
 SELECT prompt, model, fallback_model, max_tokens, temperature
 FROM ai_instructions
@@ -1655,6 +1904,24 @@ class DatabaseGateway(Protocol):
         self, record: Mapping[str, Any]
     ) -> tuple[Mapping[str, Any], bool]:
         """UPSERT рейса РЖД; второй элемент — «создан ли новый рейс»."""
+
+    async def list_rules(
+        self,
+        *,
+        source_id: str | None = None,
+        is_active: bool | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Правила мониторинга РЖД (``rzhd_watch_rules``) по дате поездки."""
+
+    async def create_rule(
+        self, record: Mapping[str, Any]
+    ) -> tuple[Mapping[str, Any], bool]:
+        """UPSERT правила РЖД; второй элемент — «создано ли новое правило»."""
+
+    async def update_rule(
+        self, rule_id: int, changes: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """Частичное обновление правила; ``None`` — правила нет."""
 
     async def fetch_ai_instruction(self, scope_key: str) -> Mapping[str, Any] | None:
         """Лимиты и промпт из ``ai_instructions`` (RLS отдаёт только активные)."""
@@ -2129,6 +2396,108 @@ class AsyncpgGateway:
         if row is None:
             raise DatabaseUnavailable("rzhd_tickets: строка не найдена после UPSERT")
         return dict(row), created
+
+    # -- правила мониторинга РЖД -------------------------------------------
+    async def list_rules(
+        self,
+        *,
+        source_id: str | None = None,
+        is_active: bool | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Правила ``rzhd_watch_rules`` (ORDER BY target_date); фильтры - ``$N``."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if source_id is not None:
+            args.append(source_id)
+            clauses.append(f"source_id = ${len(args)}")
+        if is_active is not None:
+            args.append(is_active)
+            clauses.append(f"is_active = ${len(args)}")
+        query = SQL_RULE_SELECT
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY target_date ASC, id ASC"
+        async with self._translated():
+            rows = await self._pool.fetch(query, *args)
+        return [dict(row) for row in rows]
+
+    async def create_rule(
+        self, record: Mapping[str, Any]
+    ) -> tuple[Mapping[str, Any], bool]:
+        """UPSERT по ``(source_id, from_station, to_station, target_date)``."""
+        max_price = record.get("max_price_rub")
+        price_value = (
+            Decimal(str(round(float(max_price), 2))) if max_price is not None else None
+        )
+        args: tuple[Any, ...] = (
+            record["source_id"],
+            record.get("university_name", ""),
+            record.get("student_label", ""),
+            record.get("label", ""),
+            record["from_station"],
+            record["to_station"],
+            record["target_date"],
+            int(record.get("days_before_open", RZHD_DEFAULT_DAYS_BEFORE_OPEN)),
+            list(record.get("car_types") or ["coupe", "platzkart", "sv"]),
+            price_value,
+            record.get("academic_period"),
+            bool(record.get("is_active", True)),
+        )
+        row: Mapping[str, Any] | None = None
+        created = False
+        async with self._translated():
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    inserted = await conn.fetchrow(SQL_RULE_INSERT, *args)
+                    created = inserted is not None
+                    rule_id = inserted["id"] if inserted is not None else None
+                    if rule_id is None:
+                        updated = await conn.fetchrow(SQL_RULE_UPDATE_BY_KEY, *args)
+                        rule_id = updated["id"] if updated is not None else None
+                    if rule_id is None:
+                        raise DatabaseUnavailable("rzhd_watch_rules: UPSERT не вернул id")
+                    row = await conn.fetchrow(SQL_RULE_BY_ID, rule_id)
+        if row is None:
+            raise DatabaseUnavailable("rzhd_watch_rules: строка не найдена после UPSERT")
+        return dict(row), created
+
+    async def update_rule(
+        self, rule_id: int, changes: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """PATCH правила: только колонки из :data:`RULE_PATCH_COLUMNS`, ``$N``."""
+        columns: list[str] = []
+        args: list[Any] = [rule_id]
+        for field_name, value in changes.items():
+            column = RULE_PATCH_COLUMNS.get(field_name)
+            if column is None:
+                continue
+            if field_name == "car_types":
+                args.append(list(value or []))
+                columns.append(f"{column} = ${len(args)}::text[]")
+            elif field_name == "max_price_rub":
+                args.append(
+                    Decimal(str(round(float(value), 2))) if value is not None else None
+                )
+                columns.append(f"{column} = ${len(args)}")
+            else:
+                args.append(value)
+                columns.append(f"{column} = ${len(args)}")
+        if not columns:
+            async with self._translated():
+                row = await self._pool.fetchrow(SQL_RULE_BY_ID, rule_id)
+            return dict(row) if row is not None else None
+        # S608: имена колонок берутся только из RULE_PATCH_COLUMNS (константы),
+        # значения уходят позиционными параметрами $N (asyncpg).
+        sql = (
+            f"UPDATE rzhd_watch_rules SET {', '.join(columns)}, updated_at = now() "  # noqa: S608
+            "WHERE id = $1 RETURNING id"
+        )
+        async with self._translated():
+            updated = await self._pool.fetchrow(sql, *args)
+            if updated is None:
+                return None
+            row = await self._pool.fetchrow(SQL_RULE_BY_ID, rule_id)
+        return dict(row) if row is not None else None
 
     # -- ИИ: конфиг и запись результата ------------------------------------
     async def fetch_ai_instruction(self, scope_key: str) -> Mapping[str, Any] | None:
@@ -3187,6 +3556,70 @@ async def create_rzhd_ticket(
     if not created:
         response.status_code = http_status.HTTP_200_OK
     return RzhdTicket.model_validate(row)
+
+
+# ---------------------------------------------------------------------------
+# Правила мониторинга РЖД (CONTRACT-RZHD.md §6).
+# ---------------------------------------------------------------------------
+@router.get(
+    "/rzhd/rules",
+    response_model=RzhdRuleList,
+    tags=["rzhd"],
+    summary="Правила мониторинга билетов РЖД (окно продажи 90 дней)",
+)
+async def list_rzhd_rules(
+    source_id: str | None = Query(
+        default=None,
+        max_length=64,
+        pattern=RZHD_SOURCE_ID_PATTERN,
+        description="Фильтр по источнику (spbau, spbstu, manual)",
+    ),
+    is_active: bool | None = Query(default=None, description="Только активные/выключенные"),
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> RzhdRuleList:
+    """Правила с расчётом ``sales_open_date``, ``days_until_open``, ``window_status``."""
+    rows = await gateway.list_rules(source_id=source_id, is_active=is_active)
+    items = [RzhdRule.model_validate(row) for row in rows]
+    return RzhdRuleList(items=items, total=len(items))
+
+
+@router.post(
+    "/rzhd/rules",
+    response_model=RzhdRule,
+    status_code=http_status.HTTP_201_CREATED,
+    tags=["rzhd"],
+    summary="Добавить/обновить правило мониторинга РЖД (ручная дата)",
+    responses={200: {"description": "Правило уже было — обновлено"}},
+)
+async def create_rzhd_rule(
+    payload: RzhdRuleCreate,
+    response: Response,
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> RzhdRule:
+    """UPSERT по ``(source_id, from_station, to_station, target_date)``."""
+    row, created = await gateway.create_rule(payload.to_record())
+    if not created:
+        response.status_code = http_status.HTTP_200_OK
+    return RzhdRule.model_validate(row)
+
+
+@router.patch(
+    "/rzhd/rules/{rule_id}",
+    response_model=RzhdRule,
+    tags=["rzhd"],
+    summary="Включить/отключить правило или изменить его параметры",
+)
+async def patch_rzhd_rule(
+    rule_id: int,
+    payload: RzhdRulePatch,
+    gateway: DatabaseGateway = Depends(get_gateway),
+) -> RzhdRule:
+    """Мягкое управление: ``is_active``, лимит цены, типы вагонов и др."""
+    changes = payload.model_dump(exclude_unset=True)
+    row = await gateway.update_rule(rule_id, changes)
+    if row is None:
+        raise not_found("правило РЖД", rule_id)
+    return RzhdRule.model_validate(row)
 
 
 # ---------------------------------------------------------------------------

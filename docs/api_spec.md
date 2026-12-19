@@ -2,7 +2,9 @@
 
 > Версия: 1.0 · Дата: 23.11.2026 · Статус: реализовано (`api/main.py`), тесты — `tests/test_api_tdd.py`
 > Связанные артефакты: `db/migrations/001_init_schema.sql`, `db/migrations/002_tighten_worker_grants.sql`,
-> `architecture.md` §7 (LLM Structured Output), `agents/mail_worker.py` (каскад DeepSeek), `web/` (потребитель API).
+> `db/migrations/003_rzhd_watch_rules.sql`, `CONTRACT-RZHD.md` (контур «графики вузов -> РЖД 90 дней»),
+> `architecture.md` §7 (LLM Structured Output), `agents/mail_worker.py` (каскад DeepSeek),
+> `agents/academic_calendar_watcher.py`, `agents/rzhd_watcher.py`, `web/` (потребитель API).
 
 ## 1. Назначение и рамки
 
@@ -117,7 +119,9 @@ API_CORS_ORIGINS=https://dashboard.example.com
 API работает **той же ролью**, что и воркеры (`navigator_worker`), поэтому:
 
 * `mail_accounts` — только `SELECT` + `UPDATE (last_sync_at, last_error, updated_at)`;
-* `emails`, `valuable_spam`, `vacancies`, `rzhd_tickets` — `SELECT/INSERT/UPDATE` (без `DELETE`);
+* `emails`, `valuable_spam`, `vacancies`, `rzhd_tickets`, `rzhd_watch_rules` — `SELECT/INSERT/UPDATE` (без `DELETE`);
+* `rzhd_watch_rules` (миграция `003_rzhd_watch_rules.sql`) — RLS-политика `rzhd_watch_rules_worker_all`
+  (`FOR ALL TO navigator_worker`), правила отключаются флагом `is_active`, а не удалением;
 * `mail_folders` — полный CRUD;
 * политика `vacancies_worker_active` запрещает `status = 'archived'` (`WITH CHECK`), поэтому
   `DELETE /vacancies/{id}` реализован как **мягкое скрытие** (`is_ignored = TRUE`), а не физическое удаление.
@@ -505,6 +509,76 @@ class MailAccountList(BaseModel):
 и не логирует значение переменной: `has_credentials` вычисляется на сервере по
 `os.environ.get(...)` внутри процесса API (R-05).
 
+### 3.9. Правила мониторинга РЖД (`rzhd_watch_rules`, `CONTRACT-RZHD.md`)
+
+```python
+RzhdWindowStatus = Literal["waiting_window", "pre_open_burst", "active_watch", "expired"]
+
+class RzhdRule(BaseModel):
+    id: int
+    source_id: str                           # spbau | spbstu | manual | ...
+    university_name: str = ""                # «Алфёровский университет (СПбАУ)»
+    student_label: str = ""                  # «Сын (СПбАУ)», «Дочка (СПбПУ)»
+    label: str = ""
+    from_station: str
+    to_station: str
+    target_date: date                        # дата поездки
+    days_before_open: int = 90
+    car_types: list[CarType]
+    max_price_rub: float | None = None
+    academic_period: str | None = None
+    is_active: bool = True
+    last_checked_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    sales_open_date: date                    # target_date - days_before_open (90 дней)
+    days_until_open: int                     # sales_open_date - today (может быть < 0)
+    window_status: RzhdWindowStatus          # см. таблицу ниже
+
+class RzhdRuleCreate(BaseModel):             # extra="forbid"
+    source_id: str = Field(default="manual", min_length=1, max_length=64,
+                           pattern=r"^[a-z0-9_-]+$")
+    university_name: str = Field(default="", max_length=200)
+    student_label: str = Field(default="", max_length=120)
+    label: str = Field(default="", max_length=200)
+    from_station: str = Field(min_length=1, max_length=120)
+    to_station: str = Field(min_length=1, max_length=120)
+    target_date: date
+    days_before_open: int = Field(default=90, ge=1, le=365)
+    car_types: list[CarType] = ["coupe", "platzkart", "sv"]   # непустой, без дублей
+    max_price_rub: float | None = Field(default=None, ge=0)
+    academic_period: str | None = Field(default=None, max_length=120)
+    is_active: bool = True
+    # from_station/to_station не из пробелов и не совпадают -> иначе 422
+
+class RzhdRulePatch(BaseModel):              # extra="forbid", хотя бы одно поле
+    is_active: bool | None = None
+    days_before_open: int | None = Field(default=None, ge=1, le=365)
+    car_types: list[CarType] | None = None
+    max_price_rub: float | None = Field(default=None, ge=0)
+    label: str | None = Field(default=None, max_length=200)
+    student_label: str | None = Field(default=None, max_length=120)
+    university_name: str | None = Field(default=None, max_length=200)
+    academic_period: str | None = Field(default=None, max_length=120)
+    target_date: date | None = None
+
+class RzhdRuleList(BaseModel):
+    items: list[RzhdRule]
+    total: int
+```
+
+Окно продажи (`CONTRACT-RZHD.md` §4):
+
+| `window_status` | Условие | Смысл |
+|---|---|---|
+| `expired` | `target_date < today` | поездка прошла |
+| `waiting_window` | `days_until_open > 3` | продажа ещё не открыта |
+| `pre_open_burst` | `1 <= days_until_open <= 3` | продажа откроется в ближайшие 3 дня |
+| `active_watch` | `days_until_open <= 0` и `target_date >= today` | продажа открыта, ловим места |
+
+`sales_open_date`, `days_until_open` и `window_status` вычисляются API из `target_date`
+и `days_before_open` (та же формула в `agents/rzhd_watcher.py:compute_window`).
+
 ## 4. Эндпоинты
 
 ### 4.1. `GET /api/v1/health`
@@ -816,6 +890,9 @@ POST /api/v1/ai/classify-preview
 | DELETE | `/api/v1/vacancies/{id}` | 200 | 404, 503 |
 | GET | `/api/v1/rzhd/tickets` | 200 | 422, 503 |
 | POST | `/api/v1/rzhd/tickets` | 201/200 | 422, 503 |
+| GET | `/api/v1/rzhd/rules` | 200 | 422, 503 |
+| POST | `/api/v1/rzhd/rules` | 201/200 | 422, 503 |
+| PATCH | `/api/v1/rzhd/rules/{id}` | 200 | 404, 422, 503 |
 | POST | `/api/v1/ai/classify-preview` | 200 | 422, 502, 503 |
 
 Ко всем ручкам `/api/v1/*` добавляются: `401 unauthorized`, если задана `API_ACCESS_KEY`
@@ -857,6 +934,61 @@ POST /api/v1/ai/classify-preview
 * `last_error` обрезается до 500 символов и очищается от паролей DSN/токенов;
 * SQL: `SELECT ... FROM mail_accounts a` + `LEFT JOIN`-подсчёт `count(mail_folders)` по ящику;
   фильтры — только параметрами `$N`.
+
+### 4.16. `GET /api/v1/rzhd/rules`
+
+Правила мониторинга РЖД (`rzhd_watch_rules`, `CONTRACT-RZHD.md`) с расчётом окна продажи.
+Источник правил: `agents/academic_calendar_watcher.py` (учебные графики вузов) и ручные даты
+(`POST`/`PATCH` + `manual_rules` конфига).
+
+| Query | Тип | Описание |
+|---|---|---|
+| `source_id` | str ≤ 64, `^[a-z0-9_-]+$` | Фильтр по источнику (`spbau`, `spbstu`, `manual`) |
+| `is_active` | bool | Только активные (`true`) или отключённые (`false`) |
+
+Сортировка — `target_date ASC, id ASC`. Ответ — `{"items": [RzhdRule], "total": N}`
+(пример элемента — §3.9: `sales_open_date = target_date - days_before_open`,
+`days_until_open = sales_open_date - today`, `window_status` — `expired` / `waiting_window` /
+`pre_open_burst` / `active_watch`).
+
+| Код | Когда |
+|---|---|
+| 200 | Список правил |
+| 422 | `source_id` не соответствует `^[a-z0-9_-]+$` или длиннее 64 |
+| 503 | `db_unavailable` |
+
+### 4.17. `POST /api/v1/rzhd/rules`
+
+Ручное добавление даты поездки. UPSERT по `UNIQUE (source_id, from_station, to_station, target_date)` —
+повторный POST того же ключа обновляет параметры и **не создаёт дубль**.
+
+```http
+POST /api/v1/rzhd/rules
+{"source_id": "manual", "from_station": "Санкт-Петербург", "to_station": "Елец",
+ "target_date": "2027-01-09", "student_label": "Вручную", "car_types": ["coupe", "platzkart"],
+ "max_price_rub": 6000, "days_before_open": 90}
+```
+
+| Код | Когда |
+|---|---|
+| 201 | Правило создано (ответ — `RzhdRule` с полями окна) |
+| 200 | Правило уже было — обновлено |
+| 422 | Пустые/пробельные станции, `from_station == to_station`, неизвестный `car_type`, пустой `car_types`, `days_before_open` вне 1..365, `extra` поля |
+| 503 | `db_unavailable` |
+
+### 4.18. `PATCH /api/v1/rzhd/rules/{id}`
+
+Включение/отключение даты (`{"is_active": false}`) и изменение параметров наблюдения
+(`days_before_open`, `car_types`, `max_price_rub`, `label`, `student_label`, `university_name`,
+`academic_period`, `target_date`). Физического `DELETE` нет: правило отключается флагом
+`is_active` (роль `navigator_worker` без права `DELETE`).
+
+| Код | Когда |
+|---|---|
+| 200 | Обновлённая `RzhdRule` (окно пересчитано) |
+| 404 | `not_found` — правила нет |
+| 422 | Пустое тело, невалидные значения, `extra` поля |
+| 503 | `db_unavailable` |
 
 ## 5. AI-фича: `POST /api/v1/ai/classify-preview`
 
@@ -987,7 +1119,7 @@ RLS сам отфильтрует выключенные). Аккаунтов н
 | 34 | `test_ai_classify_preview_validation` | пустой `text`, вакансия без названия, `extra` поле → `422` |
 | 35 | `test_openapi_contains_all_endpoints` | `/openapi.json` содержит все пути `/api/v1/*` |
 
-Тесты «слепых зон» (`tests/test_blind_spots.py`, 38 тестов) дополняют контракт границами,
+Тесты «слепых зон» (`tests/test_blind_spots.py`, 61 тест) дополняют контракт границами,
 error paths и безопасностью:
 
 | # | Тест | Что фиксирует контракт |
@@ -1044,10 +1176,23 @@ error paths и безопасностью:
 | 50 | `test_folder_sync_walks_every_account_and_touches_each` | `--sync-folders` обходит все ящики, `SYNC-FOLDERS: ящиков=3, …`, `touch_account` по каждому |
 | 51 | `test_touch_account_sanitizes_error_text` | `last_error` без пароля DSN/токена, обрезка до 500 символов |
 | 52 | `test_run_worker_isolates_crashed_mailbox` | падение одного ящика не отменяет остальные (`gather(return_exceptions=True)`) |
+| 53 | `test_mail_worker_since_filter_skips_old_archive` | IMAP `UNSEEN SINCE <today - max_age_days>`: письма старше 30 дней не разбираются; имя папки IMAP сохраняется |
+| 54 | `test_mail_worker_never_deletes_or_moves_messages` | `SPAM_VALUABLE`: только `STORE +FLAGS (\Seen)`, без `\Deleted`/`EXPUNGE`/`MOVE`/`COPY`; `\Deleted` — лишь при `allow_move_or_delete=true` |
+| 55 | `test_mail_worker_config_sets_depth_and_forbids_delete` | Боевой конфиг: `max_age_days=30`, `allow_move_or_delete=false`, `spam_cleanup_days=30`, `allow_spam_purge=true` |
+| 56 | `test_rzhd_window_status_boundaries` | Окно 90 дней (`waiting_window`/`pre_open_burst`/`active_watch`/`expired`) и паритет формул API↔вотчер |
+| 57 | `test_academic_calendar_watcher_multi_university_and_two_legs` | `spbau` активен, `spbstu` выключен до `enabled=true`; два плеча СПб ↔ Елец; HTML/PDF без браузера |
+| 58 | `test_rzhd_rules_crud_endpoints` | `GET/POST/PATCH /api/v1/rzhd/rules`: окно продажи, UPSERT, мягкое отключение, `422/404` |
+| 59 | `test_rzhd_rule_sql_is_parameterized_and_migration_least_privilege` | PATCH только whitelisted-колонки и `$N`; гранты/RLS миграции `003` без `BYPASSRLS` |
+| 60 | `test_mail_worker_inbox_never_purges_old_messages` | «Входящие»: только `UNSEEN SINCE` + `\Seen`; `BEFORE`/`\Deleted`/`EXPUNGE` запрещены даже при `allow_spam_purge=true` |
+| 61 | `test_mail_worker_spam_folder_purges_only_old_messages` | Папка «Спам» (имя или `\Junk`): свежие письма → `SPAM_VALUABLE`, старые (`BEFORE 30 дн`) → `+FLAGS (\Deleted)` + `EXPUNGE`; без `allow_spam_purge` очистки нет |
 
 Факт прогона: `73 passed` (35 TDD + 38 слепых зон), exit code `0` (см. `pytest.ini`, запуск
 `python -m pytest`). После задачи А (`CONTRACT.md` §3) добавлено 14 тестов слепых зон —
-итого `87` (35 TDD + 52 слепых зон).
+итого `87` (35 TDD + 52 слепых зон). После контура РЖД (`CONTRACT-RZHD.md`) добавлено
+7 тестов слепых зон (SINCE-фильтр и запрет удаления писем, окно 90 дней, мульти-вузовый
+парсер, CRUD `/rzhd/rules`, параметризация SQL и гранты) — итого `94` (35 TDD + 59 слепых зон).
+После уточнения правил почты (автоочистка «Спама» старше 30 дней, «Входящие» не трогаем)
+добавлено 2 теста слепых зон — итого `96` (35 TDD + 61 слепая зона).
 
 Запуск:
 

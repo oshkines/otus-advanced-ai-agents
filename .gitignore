@@ -35,6 +35,9 @@ screenshot-dashboard.png
 !docs/e2e-artifacts/
 !docs/e2e-artifacts/**
 
+# Личные документы пользователя (Word) — в Git не попадают, файлы остаются на диске
+*.docx
+
 # IDE
 .vscode/
 .idea/

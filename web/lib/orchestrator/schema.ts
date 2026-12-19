@@ -1,4 +1,5 @@
 import type {
+  AcademicSourceConfig,
   CoreConfig,
   DashboardUiConfig,
   E2EConfig,
@@ -144,6 +145,66 @@ function parseCore(value: unknown, issues: string[]): CoreConfig {
   };
 }
 
+/**
+ * `academic_sources` воркера (`CONTRACT-RZHD.md` §3): объект `{id: {...}}` или
+ * массив `[{id/source_id, ...}]`. Разбирается мягко — некорректная секция не
+ * роняет дашборд, а даёт пустой список (карточка вузов просто не показывается).
+ */
+function parseAcademicSources(value: unknown): AcademicSourceConfig[] {
+  const entries: Array<{ readonly key: string; readonly block: JsonObject }> = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!isJsonObject(item)) {
+        continue;
+      }
+      const rawKey = item["source_id"] ?? item["id"];
+      entries.push({ key: typeof rawKey === "string" ? rawKey : "", block: item });
+    }
+  } else if (isJsonObject(value)) {
+    for (const [key, item] of Object.entries(value)) {
+      if (isJsonObject(item)) {
+        entries.push({ key, block: item });
+      }
+    }
+  }
+
+  const sources: AcademicSourceConfig[] = [];
+  for (const { key, block } of entries) {
+    const rawId = block["source_id"] ?? block["id"];
+    const sourceId = (typeof rawId === "string" && rawId.trim().length > 0 ? rawId : key).trim();
+    if (sourceId.length === 0) {
+      continue;
+    }
+    const rawUrls = block["urls"];
+    const urls = Array.isArray(rawUrls)
+      ? rawUrls.filter((url: unknown): url is string => typeof url === "string")
+      : [];
+    const rawCarTypes = block["car_types"];
+    const carTypes = Array.isArray(rawCarTypes)
+      ? rawCarTypes.filter((item: unknown): item is string => typeof item === "string")
+      : [];
+    const rawDays = block["days_before_open"];
+    const daysBeforeOpen =
+      typeof rawDays === "number" && Number.isFinite(rawDays) ? rawDays : 90;
+    const rawMaxPrice = block["max_price_rub"];
+    const maxPriceRub =
+      typeof rawMaxPrice === "number" && Number.isFinite(rawMaxPrice) ? rawMaxPrice : null;
+    sources.push({
+      source_id: sourceId,
+      enabled: block["enabled"] === true,
+      university_name: typeof block["university_name"] === "string" ? block["university_name"] : "",
+      student_label: typeof block["student_label"] === "string" ? block["student_label"] : "",
+      urls,
+      from_station: typeof block["from_station"] === "string" ? block["from_station"] : "",
+      to_station: typeof block["to_station"] === "string" ? block["to_station"] : "",
+      days_before_open: daysBeforeOpen,
+      car_types: carTypes,
+      max_price_rub: maxPriceRub,
+    });
+  }
+  return sources;
+}
+
 function parseWorkers(value: unknown, issues: string[]): WorkerConfig[] {
   if (value === undefined) {
     return [];
@@ -169,6 +230,7 @@ function parseWorkers(value: unknown, issues: string[]): WorkerConfig[] {
       stdout_format: readString(source, "stdout_format", path, issues, "json"),
       env_required: readStringArray(source, "env_required", path, issues),
       args: readStringArray(source, "args", path, issues),
+      academic_sources: parseAcademicSources(source["academic_sources"]),
     };
   });
 }
