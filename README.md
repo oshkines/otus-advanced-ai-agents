@@ -249,7 +249,7 @@ scripts/run_bg_goal.sh "ночной страж: docs drift + здоровье" 
   `if: steps.killswitch.outputs.stopped != 'true'` — джоб стартует всегда, поэтому
   «No jobs were run» больше не возникает.
 
-**Зелёный ручной прогон (`workflow_dispatch`):** [Actions → Nightly Guard](https://github.com/oshkines/otus-advanced-ai-agents/actions/workflows/nightly-guard.yml) — джоб `guard` зелёный, к прогону приложен артефакт **`nightly-report`** (`789 Bytes`).
+**Зелёный ручной прогон (`workflow_dispatch`):** [Actions → Nightly Guard](https://github.com/oshkines/otus-advanced-ai-agents/actions/runs/50475050217) — джоб `guard` зелёный, к прогону приложен артефакт **`nightly-report`** (`789 Bytes`).
 
 ![Зелёный прогон Nightly Guard](docs/screenshots/nightly-guard-green.png)
 *Nightly Guard: ручной запуск после исправления — джоб `guard` зелёный, артефакт `nightly-report` (`789 Bytes`).*
