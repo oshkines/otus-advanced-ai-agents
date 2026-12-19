@@ -25,6 +25,7 @@ import type {
   EmailList,
   EmailStatus,
   HealthResponse,
+  MailAccountList,
   MailFolder,
   MailFolderList,
   MailFolderPatchPayload,
@@ -315,10 +316,44 @@ export function fetchDashboardSummary(
 }
 
 // ---------------------------------------------------------------------------
+// Почтовые ящики (мульти-аккаунт, CONTRACT.md §A-2).
+// ---------------------------------------------------------------------------
+export interface MailAccountsQuery {
+  readonly isActive?: boolean;
+  /** Адрес ящика; бэкенд нормализует его в lower-case и валидирует (`422` на мусор). */
+  readonly accountEmail?: string;
+}
+
+/**
+ * `GET /api/v1/mail/accounts` — активные ящики из `mail_accounts`.
+ *
+ * Ручка новая (CONTRACT.md §A-2): на старом API вернётся `404` в обычном
+ * `ApiResult` (`ok: false`), и страница `/email` покажет fallback, а не 500.
+ * Ключ `API_ACCESS_KEY` подставляет серверный прокси/Server Component — в
+ * браузерный бандл он не попадает.
+ */
+export function fetchMailAccounts(
+  query: MailAccountsQuery = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<ApiResult<MailAccountList>> {
+  const params = new URLSearchParams();
+  if (query.isActive !== undefined) {
+    params.set("is_active", String(query.isActive));
+  }
+  const accountEmail = query.accountEmail?.trim().toLowerCase() ?? "";
+  if (accountEmail.length > 0) {
+    params.set("account_email", accountEmail);
+  }
+  return request<MailAccountList>(withQuery(`${API_PREFIX}/mail/accounts`, params), { timeoutMs });
+}
+
+// ---------------------------------------------------------------------------
 // Почтовые папки.
 // ---------------------------------------------------------------------------
 export interface MailFoldersQuery {
   readonly accountId?: number;
+  /** Фильтр по адресу ящика (`a.email = lower($N)`, CONTRACT.md §A-3). */
+  readonly accountEmail?: string;
   readonly scanMode?: ScanMode;
   readonly isSelectable?: boolean;
 }
@@ -330,6 +365,10 @@ export function fetchMailFolders(
   const params = new URLSearchParams();
   if (query.accountId !== undefined) {
     params.set("account_id", String(query.accountId));
+  }
+  const accountEmail = query.accountEmail?.trim().toLowerCase() ?? "";
+  if (accountEmail.length > 0) {
+    params.set("account_email", accountEmail);
   }
   if (query.scanMode !== undefined) {
     params.set("scan_mode", query.scanMode);
@@ -376,6 +415,8 @@ export interface EmailsQuery {
   readonly category?: AiCategory;
   readonly folderId?: number;
   readonly status?: EmailStatus;
+  /** Фильтр по адресу ящика (`account_email`, CONTRACT.md §A-4). */
+  readonly accountEmail?: string;
 }
 
 export function fetchEmails(
@@ -394,6 +435,10 @@ export function fetchEmails(
   }
   if (query.status !== undefined) {
     params.set("status", query.status);
+  }
+  const accountEmail = query.accountEmail?.trim().toLowerCase() ?? "";
+  if (accountEmail.length > 0) {
+    params.set("account_email", accountEmail);
   }
   return request<EmailList>(withQuery(`${API_PREFIX}/emails`, params), { timeoutMs });
 }
