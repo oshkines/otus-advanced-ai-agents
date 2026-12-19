@@ -66,17 +66,19 @@
 {
   "workers": [
     { "id": "academic_calendar_watcher", "script": "agents/academic_calendar_watcher.py",
-      "enabled": false, "schedule": "0 6 * * *",
+      "enabled": true, "schedule": "0 6 * * *",
       "env_required": ["DATABASE_URL", "ENV_DEEPSEEK_API_KEY"], "args": ["--once"] },
-    { "id": "rzhd_watcher", "script": "agents/rzhd_watcher.py", "enabled": false,
+    { "id": "rzhd_watcher", "script": "agents/rzhd_watcher.py", "enabled": true,
       "schedule": "0 */2 * * *", "env_required": ["DATABASE_URL"],
       "args": ["--once", "--from", "SPB", "--to", "YEL",
-               "--car-types", "coupe,platzkart,sv", "--purpose", "university-holidays"],
+               "--car-types", "coupe,platzkart", "--purpose", "university-holidays",
+               "--prefer-lower-berth"],
       "poll_interval_sec": 1800,
       "api_url": "https://ticket.rzd.ru/api/v1/railway-service/prices/train-pricing",
       "suggest_url": "https://ticket.rzd.ru/api/v1/suggests",
       "http_timeout_sec": 20, "http_retries": 2,
       "station_codes": {},
+      "route_defaults": { "car_types": ["platzkart", "coupe"], "prefer_lower_berth": true },
       "telegram": { "enabled": true, "script": "agents/telegram_sender.py", "timeout_sec": 30 },
       "ai": { "base_url": "https://api.deepseek.com", "api_key": "ENV_DEEPSEEK_API_KEY",
               "model": "deepseek-chat", "fallback_model": "deepseek-reasoner",
@@ -86,13 +88,13 @@
         "spbau": { "enabled": true, "university_name": "<Алфёровский университет (СПбАУ)>",
                    "student_label": "<Сын (СПбАУ)>", "urls": ["https://spbau.ru/", "https://spbau.ru/education/"],
                    "from_station": "<Санкт-Петербург>", "to_station": "<Елец>",
-                   "days_before_open": 90, "car_types": ["coupe", "platzkart", "sv"],
-                   "max_price_rub": null },
+                   "days_before_open": 90, "car_types": ["platzkart", "coupe"],
+                   "prefer_lower_berth": true, "max_price_rub": null },
         "spbstu": { "enabled": false, "university_name": "<СПбПУ Петра Великого>",
                     "student_label": "<Дочка (СПбПУ)>", "urls": ["https://spbstu.ru/"],
                     "from_station": "<Санкт-Петербург>", "to_station": "<Елец>",
-                    "days_before_open": 90, "car_types": ["coupe", "platzkart", "sv"],
-                    "max_price_rub": null }
+                    "days_before_open": 90, "car_types": ["platzkart", "coupe"],
+                    "prefer_lower_berth": true, "max_price_rub": null }
       },
       "manual_rules": [] }
   ]
@@ -107,14 +109,16 @@
 > самописный парсер ядра `src/notification_router.cpp` (в нём есть разбор
 > `\uXXXX` и суррогатных пар).
 >
-> **`enabled` воркеров.** Оба воркера объявлены с `enabled: false`: включение —
-> осознанное действие владельца (нужны `DATABASE_URL`, `ENV_DEEPSEEK_API_KEY`,
-> для Telegram — `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`), после `enabled: true`
-> ядро начнёт реальные сетевые обходы вузов/РЖД и расход токенов LLM.
-> Флаги `--from/--to/--car-types/--purpose` в `args` — метки для карточки
-> дашборда «Параметры мониторинга» (`web/app/(dashboard)/rzhd/page.tsx`);
+> **`enabled` воркеров.** В ветке `feat/rzhd-lower-berth` оба воркера включены
+> (`enabled: true`): ядро выполняет реальные сетевые обходы вузов/РЖД и расходует
+> токены LLM (нужны `DATABASE_URL`, `ENV_DEEPSEEK_API_KEY`, для Telegram —
+> `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`). Выключение — `enabled: false`.
+> Флаги `--from/--to/--car-types/--purpose/--prefer-lower-berth` в `args` — метки
+> для карточки дашборда «Параметры мониторинга» (`web/app/(dashboard)/rzhd/page.tsx`);
 > состав правил они не меняют (правила берутся из `rzhd_watch_rules` и
 > `manual_rules`), поэтому `rzhd_watcher.py` принимает их наравне с `--once`.
+> Приоритет нижних полок включается данными: `route_defaults.prefer_lower_berth`
+> (или одноимённое поле блока `workers[rzhd_watcher]`) и флаг `--prefer-lower-berth`.
 
 | Поле источника | Тип | Смысл |
 |---|---|---|
@@ -124,7 +128,8 @@
 | `urls` | str[] | http(s)-страницы учебного графика (HTML; PDF-ссылки ищутся в HTML) |
 | `from_station` / `to_station` | str | Плечо поездки: дом -> вуз и обратно |
 | `days_before_open` | int | По умолчанию 90 (окно продажи РЖД) |
-| `car_types` | str[] | Разрешённые типы вагонов |
+| `car_types` | str[] | Разрешённые типы вагонов (в конфиге: `platzkart`, `coupe` — без СВ) |
+| `prefer_lower_berth` | bool | Приоритет нижних полок (купе/плацкарт: нечётные места 1, 3, 5...) |
 | `max_price_rub` | number \| null | Лимит цены, `null` — без лимита |
 
 `manual_rules` — массив разовых правил (та же схема, что у
@@ -157,6 +162,11 @@ days_until_open  = sales_open_date - today                  # может быт�
 
 Предложения РЖД (`search_offers`) фильтруются: `seats_available > 0`,
 `car_type in car_types`, `price_rub <= max_price_rub` (если лимит задан).
+Нижние полки (`lower_seats_available`) считаются по полю `lowerSeats`/`lower_seats`
+из ответа РЖД, иначе по нечётным номерам мест (`1, 3, 5...`) купе и плацкарта
+(без списка мест — оценка `(seats + 1) // 2`), для СВ/сидячих/люкса — 0.
+При `prefer_lower_berth: true` предложения с нижними полками сортируются первыми
+(внутри группы — по цене), а количество нижних мест попадает в текст уведомления.
 Новые предложения сохраняются в `rzhd_tickets` (UPSERT) и анонсируются в Telegram
 через `agents/telegram_sender.py`, если заданы и `TELEGRAM_BOT_TOKEN`, и
 `TELEGRAM_CHAT_ID` (алиасы `ENV_TELEGRAM_*` тоже поддерживаются).
@@ -189,8 +199,9 @@ days_until_open  = sales_open_date - today                  # может быт�
 
 * `agents/academic_calendar_watcher.py --dry-run` — источники и настройки без сети/БД/LLM;
   `--once` — один обход источников; без флагов — сервис-цикл (`poll_interval_sec`).
-* `agents/rzhd_watcher.py --dry-run` — правила `manual_rules` и окна без сети/БД;
-  `--once` — один цикл опроса; без флагов — сервис-цикл.
+* `agents/rzhd_watcher.py --dry-run` — правила `manual_rules`, окна и
+  `prefer_lower_berth` без сети/БД; `--once` — один цикл опроса;
+  `--prefer-lower-berth` — приоритет нижних полок; без флагов — сервис-цикл.
 
 Тесты (`tests/test_blind_spots.py`, разделы 16–20): SINCE-фильтр почты и запрет
 удаления/перемещения писем; границы статусов окна + паритет API↔вотчер;

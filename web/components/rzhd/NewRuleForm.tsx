@@ -14,12 +14,12 @@ const INPUT_CLASS =
   "placeholder:text-idle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 " +
   "disabled:cursor-progress disabled:opacity-60";
 
-/** Варианты селекта «Тип вагона»: `all` → `coupe, platzkart, sv` (дефолт контракта). */
+/** Варианты селекта «Тип вагона»: `all` → `platzkart, coupe` (дефолт формы, без СВ). */
 const CAR_TYPE_OPTIONS: ReadonlyArray<{
   readonly value: "all" | CarType;
   readonly label: string;
 }> = [
-  { value: "all", label: "Купе, плацкарт, СВ (все)" },
+  { value: "all", label: "Плацкарт, Купе" },
   { value: "coupe", label: "Купе" },
   { value: "platzkart", label: "Плацкарт" },
   { value: "sv", label: "СВ" },
@@ -27,7 +27,8 @@ const CAR_TYPE_OPTIONS: ReadonlyArray<{
   { value: "luxury", label: "Люкс" },
 ];
 
-const DEFAULT_CAR_TYPES: readonly CarType[] = ["coupe", "platzkart", "sv"];
+/** Дефолт формы: нижние полки есть только в плацкарте и купе (СВ не выбираем). */
+const DEFAULT_CAR_TYPES: readonly CarType[] = ["platzkart", "coupe"];
 
 type FormStatus = "idle" | "pending" | "success" | "error";
 

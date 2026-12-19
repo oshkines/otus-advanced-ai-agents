@@ -2490,6 +2490,62 @@ def test_rzhd_window_status_boundaries() -> None:
     assert api.rzhd_window_status(today + timedelta(days=30), 30, today=today) == "active_watch"
 
 
+def test_rzhd_lower_berth_preference_in_offers_and_notification() -> None:
+    """`prefer_lower_berth: true`: нижние полки считаются, идут первыми и видны в тексте."""
+    settings = rw.load_rzhd_settings(PROJECT_ROOT / "config" / "orchestrator.json")
+    assert settings.prefer_lower_berth is True, "в боевом конфиге приоритет нижних полок включён"
+
+    payload: dict[str, Any] = {
+        "Trains": [
+            {
+                "number": "001A",
+                "date0": "2027-01-09",
+                "Cars": [
+                    {"type": "СВ", "freeSeats": 3, "tariff": 1000},
+                    {"type": "Плацкарт", "freeSeats": 4, "tariff": 3000},
+                ],
+            },
+            {
+                "number": "002A",
+                "date0": "2027-01-09",
+                "Cars": [
+                    {"type": "Купе", "freeSeats": 6, "tariff": 9000, "lowerSeats": 4},
+                    {"type": "Купе", "freeSeats": 2, "tariff": 5000, "seats": [1, 2]},
+                ],
+            },
+        ]
+    }
+    offers = rw.parse_prices_payload(payload, travel_date=date(2027, 1, 9))
+    by_key = {
+        (offer.train_number, offer.car_type, offer.seats_available): offer for offer in offers
+    }
+    assert by_key[("001A", "sv", 3)].lower_seats_available == 0, "в СВ нижние полки не считаем"
+    assert by_key[("001A", "platzkart", 4)].lower_seats_available == 2, "нечётные 1,3,5... -> 2"
+    assert by_key[("002A", "coupe", 6)].lower_seats_available == 4, "поле lowerSeats из ответа РЖД"
+    assert by_key[("002A", "coupe", 2)].lower_seats_available == 1, "список мест [1, 2] -> одно нижнее"
+
+    rule = rw.WatchRule(
+        from_station="Санкт-Петербург",
+        to_station="Елец",
+        target_date=date(2027, 1, 9),
+        car_types=("coupe", "platzkart", "sv"),
+    )
+    cheapest = rw.select_offers(offers, rule)
+    assert [offer.price_rub for offer in cheapest] == [1000.0, 3000.0, 5000.0, 9000.0]
+    preferred = rw.select_offers(offers, rule, prefer_lower_berth=True)
+    assert [offer.lower_seats_available for offer in preferred] == [2, 1, 4, 0], (
+        "сначала предложения с нижними полками (по цене), СВ без нижних - в конце"
+    )
+    assert preferred[-1].car_type == "sv"
+
+    window = rw.compute_window(rule.target_date, today=date(2026, 12, 1))
+    message = rw.format_offer_message(rule, window, preferred)
+    assert "нижних мест 2" in message and "нижних мест 0" in message
+    assert message.index("001A, platzkart") < message.index("001A, sv"), (
+        "в тексте уведомления нижние полки тоже идут первыми"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 18. Парсер учебных графиков: два вуза (СПбАУ активен, СПбПУ - шаблон), два плеча.
 # ---------------------------------------------------------------------------
@@ -2549,7 +2605,7 @@ def test_academic_calendar_watcher_multi_university_and_two_legs() -> None:
     assert outbound.student_label == "Сын (СПбАУ)"
     assert inbound.student_label == "Сын (СПбАУ)"
     assert outbound.academic_period == "Зимние каникулы"
-    assert list(outbound.car_types) == ["coupe", "platzkart", "sv"]
+    assert list(outbound.car_types) == ["coupe", "platzkart"]
     # Прошедшие периоды в правила не превращаются.
     past = [
         acw.VacationPeriod(
@@ -2618,8 +2674,9 @@ def test_academic_calendar_watcher_multi_university_and_two_legs() -> None:
     assert rw.monitoring_labels(parsed) == {
         "from": "SPB",
         "to": "YEL",
-        "car_types": ["coupe", "platzkart", "sv"],
+        "car_types": ["coupe", "platzkart"],
         "purpose": "university-holidays",
+        "prefer_lower_berth": True,
     }
     calendar_worker = [
         worker for worker in document["workers"] if worker["id"] == "academic_calendar_watcher"
