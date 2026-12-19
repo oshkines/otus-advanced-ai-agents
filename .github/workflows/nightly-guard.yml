@@ -1,0 +1,232 @@
+# Ночной страж документации и здоровья AI Dev Orchestrator.
+#
+# Триггеры: расписание 02:00 UTC (cron '0 2 * * *') и ручной запуск (workflow_dispatch).
+# Что делает:
+#   1. Kill Switch: наличие `.agent-stop` в корне останавливает прогон (дальнейшие шаги
+#      не выполняются, причина попадает в отчёт и `GITHUB_STEP_SUMMARY`);
+#   2. Drift-проверка: `docs/api_spec.md` и `CONTRACT.md` против ручек FastAPI
+#      (`api.main:app`) — код, не описанный в спецификации, роняет прогон;
+#   3. Backend: `ruff check api/ agents/ tests/` + `pytest -q -p no:cacheprovider`;
+#   4. Frontend: `npm ci` + `node --test tests/*.test.mjs`;
+#   5. Отчёт (`nightly-report`) + шаблон запуска фонового агента
+#      (`scripts/run_bg_goal.sh` с `timeout 15m`, kill-switch и лимитом 15 итераций).
+#
+# Секреты не требуются: тесты подменяют БД и LLM фейками (.env в CI не используется).
+name: Nightly Guard
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+# Минимальные права токена: только чтение репозитория.
+permissions:
+  contents: read
+
+# Новый запуск в ту же ветку отменяет устаревший прогон.
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Nightly guard (kill-switch, docs drift, ruff, pytest, node --test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      REPORT_PATH: ${{ runner.temp }}/nightly-report.md
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 1. Kill Switch: файл .agent-stop в корне — немедленная остановка фонового агента.
+      - name: Kill-switch check (.agent-stop)
+        id: kill
+        run: |
+          if [ -f .agent-stop ]; then
+            echo "::warning::Обнаружен .agent-stop — фоновый агент остановлен, проверки пропущены"
+            echo "stop=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Kill Switch: ОСТАНОВЛЕНО"
+              echo
+              echo "Найден файл \`.agent-stop\` в корне репозитория. Причина:"
+              echo
+              echo '```text'
+              head -n 20 .agent-stop
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "stop=false" >> "$GITHUB_OUTPUT"
+            echo "Kill Switch: .agent-stop не найден — прогон разрешён" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Setup Python 3.12
+        if: steps.kill.outputs.stop != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        if: steps.kill.outputs.stop != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff
+
+      # 2. Дрейф документации: ручки FastAPI <-> docs/api_spec.md и CONTRACT.md.
+      - name: Docs <-> code drift (api_spec.md, CONTRACT.md)
+        id: drift
+        if: steps.kill.outputs.stop != 'true'
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path.cwd()))
+          from api.main import app  # noqa: E402 - импорт после правки sys.path
+
+          PREFIX = "/api/v1"
+          PARAM_RE = re.compile(r"\{[^}]*\}")
+          DOC_RE = re.compile(r"`(/api/v1/[A-Za-z0-9_\-{}/]+)`")
+
+          def normalize(path: str) -> str:
+              return PARAM_RE.sub("{}", path.rstrip("/"))
+
+          routes = set()
+          # FastAPI 0.16x заворачивает подключённые роутеры (_IncludedRouter), поэтому
+          # поверхность API берём из OpenAPI-схемы: app.openapi() работает и при
+          # выключенном /openapi.json (ENV_MODE=production).
+          for route in app.routes:
+              path = getattr(route, "path", "")
+              methods = getattr(route, "methods", None) or set()
+              if path.startswith(PREFIX) and (methods - {"HEAD", "OPTIONS"}):
+                  routes.add(normalize(path))
+          if not routes:
+              routes = {
+                  normalize(path)
+                  for path in app.openapi().get("paths", {})
+                  if path.startswith(PREFIX)
+              }
+
+          def documented(name: str) -> set[str]:
+              text = Path(name).read_text(encoding="utf-8")
+              found = set()
+              for match in DOC_RE.finditer(text):
+                  value = match.group(1)
+                  if "*" in value:
+                      continue
+                  found.add(normalize(value))
+              return found
+
+          spec = documented("docs/api_spec.md")
+          contract = documented("CONTRACT.md")
+
+          undocumented = sorted(routes - spec)
+          stale = sorted(spec - routes)
+          pending = sorted(contract - routes)
+
+          lines = ["## Drift: docs/api_spec.md и CONTRACT.md против кода", ""]
+          lines.append(f"- Ручки в коде (`api.main:app`): {len(routes)}")
+          lines.append(f"- Ручки в `docs/api_spec.md`: {len(spec)}")
+          lines.append(f"- В коде, но не в спецификации: {len(undocumented)}")
+          lines.append(f"- В спецификации, но не в коде: {len(stale)}")
+          lines.append(f"- Цели `CONTRACT.md`, ещё не реализованные: {len(pending)}")
+          lines.append("")
+          if undocumented:
+              lines.append("### FAIL: ручки кода без описания в docs/api_spec.md")
+              lines.extend(f"- `{path}`" for path in undocumented)
+              lines.append("")
+          if stale:
+              lines.append("### WARN: спецификация описывает ручки, которых нет в коде")
+              lines.extend(f"- `{path}`" for path in stale)
+              lines.append("")
+          if pending:
+              lines.append("### PENDING: задачи CONTRACT.md (ещё не реализованы)")
+              lines.extend(f"- `{path}`" for path in pending)
+              lines.append("")
+
+          report = os.environ.get("REPORT_PATH", "")
+          if report:
+              with open(report, "a", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines) + "\n")
+
+          print("\n".join(lines))
+          for path in stale:
+              print(f"::warning title=api_spec drift::Спецификация описывает {path}, но ручки в коде нет")
+          if undocumented:
+              for path in undocumented:
+                  print(f"::error title=api_spec drift::Ручка {path} не описана в docs/api_spec.md")
+              raise SystemExit(1)
+          PY
+
+      # 3. Backend-гейт: линт/SAST и unit-тесты (без e2e, без сети и секретов).
+      - name: Lint + SAST (ruff)
+        if: steps.kill.outputs.stop != 'true'
+        run: ruff check api/ agents/ tests/
+
+      - name: Unit tests (pytest)
+        if: steps.kill.outputs.stop != 'true'
+        run: pytest -q -p no:cacheprovider
+
+      # 4. Frontend-гейт: unit-тесты слоя безопасности и ящиков (встроенный node --test).
+      - name: Setup Node.js 20
+        if: steps.kill.outputs.stop != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies (lockfile)
+        if: steps.kill.outputs.stop != 'true'
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+
+      - name: Web unit tests (node --test)
+        if: steps.kill.outputs.stop != 'true'
+        working-directory: web
+        run: node --test tests/*.test.mjs
+
+      # 5. Отчёт и шаблон запуска фонового агента (выполняется всегда, даже при остановке).
+      - name: Report and background agent template
+        if: always()
+        run: |
+          STOPPED="${{ steps.kill.outputs.stop }}"
+          STOPPED="${STOPPED:-false}"
+          {
+            echo "# Nightly Guard report — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo "- Репозиторий: ${{ github.repository }}@${{ github.sha }}"
+            echo "- Ветка: ${{ github.ref_name }}"
+            echo "- Kill Switch (.agent-stop): ${STOPPED}"
+            echo
+          } >> "$REPORT_PATH"
+          if [ "$STOPPED" = "true" ]; then
+            echo "Прогон остановлен файлом .agent-stop: проверки не выполнялись." >> "$REPORT_PATH"
+          fi
+          {
+            echo
+            echo "## Шаблон запуска фонового агента"
+            echo
+            echo '```bash'
+            echo 'export BG_MAX_ITERATIONS=15 BG_TIME_LIMIT=15m BG_TOKEN_BUDGET=400000'
+            echo 'scripts/run_bg_goal.sh "ночной страж: docs drift + здоровье" -- \'
+            echo '  codex exec --full-auto "Проверь docs/api_spec.md и CONTRACT.md против кода, прогони ruff, pytest, node --test"'
+            echo '# либо Cline CLI:'
+            echo 'scripts/run_bg_goal.sh "ночной страж: docs drift + здоровье" -- \'
+            echo '  cline task "Проверь docs/api_spec.md и CONTRACT.md против кода"'
+            echo '```'
+          } >> "$REPORT_PATH"
+          cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload nightly report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-report
+          path: ${{ runner.temp }}/nightly-report.md
+          retention-days: 14
