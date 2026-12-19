@@ -1410,6 +1410,7 @@ def test_openapi_contains_all_endpoints() -> None:
         expected = {
             f"{API_PREFIX}/health",
             f"{API_PREFIX}/dashboard/summary",
+            f"{API_PREFIX}/mail/accounts",
             f"{API_PREFIX}/mail/folders",
             f"{API_PREFIX}/mail/folders/{{folder_id}}",
             f"{API_PREFIX}/mail/sync-folders",

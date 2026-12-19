@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "core": {
     "name": "ai-dev-orchestrator-core",
     "runtime": "cpp20",
@@ -17,7 +17,16 @@
       "schedule": null,
       "timeout_sec": 900,
       "stdout_format": "json",
-      "env_required": ["DATABASE_URL", "ENV_DEEPSEEK_API_KEY", "ENV_MAIL_PRIMARY_USERNAME", "ENV_MAIL_PRIMARY_PASSWORD"],
+      "env_required": [
+        "DATABASE_URL",
+        "ENV_DEEPSEEK_API_KEY",
+        "ENV_MAIL_PRIMARY_USERNAME",
+        "ENV_MAIL_PRIMARY_PASSWORD",
+        "ENV_MAIL_YANDEX_USERNAME",
+        "ENV_MAIL_YANDEX_PASSWORD",
+        "ENV_MAIL_GMAIL_USERNAME",
+        "ENV_MAIL_GMAIL_PASSWORD"
+      ],
       "args": [],
       "label": "oshkines@mail.ru",
       "ai": {
@@ -70,6 +79,42 @@
           "white_list": [],
           "white_list_domains": [],
           "enabled": true
+        },
+        {
+          "id": "yandex",
+          "label": "oshkines@yandex.ru",
+          "imap_host": "imap.yandex.ru",
+          "imap_port": 993,
+          "use_ssl": true,
+          "username": "ENV_MAIL_YANDEX_USERNAME",
+          "password": "ENV_MAIL_YANDEX_PASSWORD",
+          "mailbox": "INBOX",
+          "search": ["UNSEEN"],
+          "poll_interval_sec": 120,
+          "connect_timeout_sec": 15,
+          "command_timeout_sec": 30,
+          "max_messages_per_poll": 10,
+          "white_list": [],
+          "white_list_domains": [],
+          "enabled": true
+        },
+        {
+          "id": "gmail",
+          "label": "evgeniy.oshkin@gmail.com",
+          "imap_host": "imap.gmail.com",
+          "imap_port": 993,
+          "use_ssl": true,
+          "username": "ENV_MAIL_GMAIL_USERNAME",
+          "password": "ENV_MAIL_GMAIL_PASSWORD",
+          "mailbox": "INBOX",
+          "search": ["UNSEEN"],
+          "poll_interval_sec": 120,
+          "connect_timeout_sec": 15,
+          "command_timeout_sec": 30,
+          "max_messages_per_poll": 10,
+          "white_list": [],
+          "white_list_domains": [],
+          "enabled": true
         }
       ]
     },
@@ -103,7 +148,15 @@
       "schedule": "*/10 * * * *",
       "timeout_sec": 300,
       "stdout_format": "json",
-      "env_required": ["DATABASE_URL", "ENV_MAIL_PRIMARY_USERNAME", "ENV_MAIL_PRIMARY_PASSWORD"],
+      "env_required": [
+        "DATABASE_URL",
+        "ENV_MAIL_PRIMARY_USERNAME",
+        "ENV_MAIL_PRIMARY_PASSWORD",
+        "ENV_MAIL_YANDEX_USERNAME",
+        "ENV_MAIL_YANDEX_PASSWORD",
+        "ENV_MAIL_GMAIL_USERNAME",
+        "ENV_MAIL_GMAIL_PASSWORD"
+      ],
       "args": ["--sync-folders"]
     },
     {

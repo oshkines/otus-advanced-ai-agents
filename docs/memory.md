@@ -19,6 +19,18 @@
   `api_key=…`); плейсхолдер `CHANGE_ME` считается незаданным секретом (fail-closed).
   Тестовый набор: 73 passed (35 TDD + 38 слепых зон) + `web/tests/security-proxy.test.mjs`
   (8 тестов, `node --test`).
+- Мульти-аккаунтная почта (`feat/multi-mailbox-backend`, `CONTRACT.md` §3, задача А): воркер
+  `agents/mail_worker.py` обслуживает **все** активные ящики из `mail_accounts` (три корутины,
+  `asyncio.gather` с `return_exceptions=True` — падение одного ящика не отменяет остальные);
+  пароль/логин читаются только из окружения по `env_password_key`/`username_env_key`
+  (`CHANGE_ME` = «не задано»), ящик без учётных данных пропускается с диагностикой
+  (`masked_account` + имя переменной), `last_error` очищается от паролей DSN/токенов;
+  `--dry-run` показывает ящики из `mail_accounts` (с маскированными адресами). API:
+  `GET /api/v1/mail/accounts` (DTO `MailAccountItem`/`MailAccountList`, только имена переменных
+  и `has_credentials`), `account_email` в `/mail/folders` и `/emails` + фильтр `?account_email=`
+  (невалидный адрес → `422`), разбивка `mail.by_account` в `/dashboard/summary` одним
+  SQL-агрегатом. `config/orchestrator.json` (ASCII-only) — три провайдера legacy-режима
+  (`mail.ru`, `yandex`, `gmail`). Тесты: +14 в `tests/test_blind_spots.py` (итого 87).
 ## Ловушки и ограничения
 - Не давать ИИ-агенту Cline трогать файлы `.env`.
 - Все токены от Telegram читать строго через переменные окружения Windows.
