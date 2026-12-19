@@ -167,7 +167,7 @@
       "id": "academic_calendar_watcher",
       "script": "agents/academic_calendar_watcher.py",
       "interpreter": "python",
-      "enabled": false,
+      "enabled": true,
       "schedule": "0 6 * * *",
       "timeout_sec": 300,
       "stdout_format": "json",
@@ -178,7 +178,7 @@
       "id": "rzhd_watcher",
       "script": "agents/rzhd_watcher.py",
       "interpreter": "python",
-      "enabled": false,
+      "enabled": true,
       "schedule": "0 */2 * * *",
       "timeout_sec": 180,
       "stdout_format": "json",
@@ -187,8 +187,9 @@
         "--once",
         "--from", "SPB",
         "--to", "YEL",
-        "--car-types", "coupe,platzkart,sv",
-        "--purpose", "university-holidays"
+        "--car-types", "coupe,platzkart",
+        "--purpose", "university-holidays",
+        "--prefer-lower-berth"
       ],
       "poll_interval_sec": 1800,
       "api_url": "https://ticket.rzd.ru/api/v1/railway-service/prices/train-pricing",
@@ -196,6 +197,10 @@
       "http_timeout_sec": 20,
       "http_retries": 2,
       "station_codes": {},
+      "route_defaults": {
+        "car_types": ["coupe", "platzkart"],
+        "prefer_lower_berth": true
+      },
       "telegram": {
         "enabled": true,
         "script": "agents/telegram_sender.py",
@@ -220,7 +225,8 @@
           "from_station": "\u0421\u0430\u043d\u043a\u0442-\u041f\u0435\u0442\u0435\u0440\u0431\u0443\u0440\u0433",
           "to_station": "\u0415\u043b\u0435\u0446",
           "days_before_open": 90,
-          "car_types": ["coupe", "platzkart", "sv"],
+          "car_types": ["coupe", "platzkart"],
+          "prefer_lower_berth": true,
           "max_price_rub": null
         },
         "spbstu": {
@@ -231,7 +237,8 @@
           "from_station": "\u0421\u0430\u043d\u043a\u0442-\u041f\u0435\u0442\u0435\u0440\u0431\u0443\u0440\u0433",
           "to_station": "\u0415\u043b\u0435\u0446",
           "days_before_open": 90,
-          "car_types": ["coupe", "platzkart", "sv"],
+          "car_types": ["coupe", "platzkart"],
+          "prefer_lower_berth": true,
           "max_price_rub": null
         }
       },

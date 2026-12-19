@@ -19,7 +19,11 @@
 ответ нормализуется в :class:`TrainOffer`, фильтруется по ``car_types`` и
 ``max_price_rub``, новые предложения сохраняются в ``rzhd_tickets`` (UPSERT по
 параметрам рейса) и анонсируются в Telegram через ``agents/telegram_sender.py``
-(если заданы ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``).
+(если заданы ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``). При
+``prefer_lower_berth: true`` (``route_defaults`` в блоке ``rzhd_watcher`` или
+CLI-флаг ``--prefer-lower-berth``) считаются нижние полки (нечётные места
+купе/плацкарта 1, 3, 5... или поле ``lower_seats`` из ответа РЖД): предложения
+с нижними полками сортируются первыми, а их число попадает в текст уведомления.
 
 Безопасность (``.clinerules/security.md``):
 
@@ -53,7 +57,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -98,6 +102,9 @@ WATCHABLE_STATUSES: frozenset[str] = frozenset({WINDOW_PRE_OPEN, WINDOW_ACTIVE})
 
 VALID_CAR_TYPES: tuple[str, ...] = ("coupe", "platzkart", "sv", "sitting", "luxury")
 DEFAULT_CAR_TYPES: tuple[str, ...] = ("coupe", "platzkart", "sv")
+# Нижние полки считаются только для купе/плацкарта: нечётные места 1, 3, 5...
+# (или поле ``lower_seats`` из ответа РЖД); для остальных типов вагонов - 0.
+LOWER_BERTH_CAR_TYPES: frozenset[str] = frozenset({"coupe", "platzkart"})
 
 DEFAULT_API_URL: str = "https://ticket.rzd.ru/api/v1/railway-service/prices/train-pricing"
 DEFAULT_SUGGEST_URL: str = "https://ticket.rzd.ru/api/v1/suggests"
@@ -198,6 +205,7 @@ class TrainOffer:
     seats_available: int
     price_rub: float | None = None
     booking_url: str | None = None
+    lower_seats_available: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +234,7 @@ class RzhdSettings:
     dsn_env: str = DEFAULT_DSN_ENV
     db_command_timeout_sec: float = DEFAULT_DB_COMMAND_TIMEOUT_SEC
     db_connect_timeout_sec: float = DEFAULT_DB_CONNECT_TIMEOUT_SEC
+    prefer_lower_berth: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +534,10 @@ def load_rzhd_settings(path: Path = DEFAULT_CONFIG) -> RzhdSettings:
     block = extract_rzhd_block(document)
     telegram_block = block.get("telegram")
     telegram_raw: Mapping[str, Any] = telegram_block if isinstance(telegram_block, Mapping) else {}
+    route_defaults_block = block.get("route_defaults")
+    route_defaults: Mapping[str, Any] = (
+        route_defaults_block if isinstance(route_defaults_block, Mapping) else {}
+    )
     api_url = require_http_url(as_text(block.get("api_url"), DEFAULT_API_URL), field_name="api_url")
     suggest_url = require_http_url(
         as_text(block.get("suggest_url"), DEFAULT_SUGGEST_URL), field_name="suggest_url"
@@ -551,6 +564,10 @@ def load_rzhd_settings(path: Path = DEFAULT_CONFIG) -> RzhdSettings:
         ),
         manual_rules=parse_manual_rules(block.get("manual_rules")),
         dsn_env=parse_dsn_env(document),
+        prefer_lower_berth=as_bool(
+            route_defaults.get("prefer_lower_berth", block.get("prefer_lower_berth")),
+            False,
+        ),
     )
 
 
@@ -705,6 +722,72 @@ def extract_suggest_code(payload: Any, station: str) -> str | None:
     return fallback
 
 
+LOWER_SEAT_KEYS: tuple[str, ...] = (
+    "lowerSeats",
+    "LowerSeats",
+    "lower_seats",
+    "lowerSeatsCount",
+    "LowerSeatsCount",
+    "lowerBerths",
+    "lower_berth_seats",
+)
+SEAT_LIST_KEYS: tuple[str, ...] = (
+    "seats",
+    "Seats",
+    "places",
+    "Places",
+    "seatNumbers",
+    "SeatNumbers",
+    "freeSeats",
+    "FreeSeats",
+    "numbers",
+    "Numbers",
+)
+
+
+def extract_seat_numbers(car: Mapping[str, Any]) -> list[int]:
+    """Номера мест из поля-массива ответа РЖД (``seats: [1, 3, 5]``)."""
+    for key in SEAT_LIST_KEYS:
+        value = car.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        numbers: list[int] = []
+        for item in value:
+            text = as_text(item)
+            if text.isdigit():
+                numbers.append(int(text))
+        if numbers:
+            return numbers
+    return []
+
+
+def count_lower_seats(
+    car: Mapping[str, Any],
+    car_type: str,
+    seats: int,
+    *,
+    seat_numbers: Sequence[int] = (),
+) -> int:
+    """Нижние места вагона (купе/плацкарт): поля ``lower_seats*`` РЖД или нечётные места.
+
+    Порядок: явное поле ``lower_seats*`` из ответа РЖД -> список номеров мест
+    (нечётные ``1, 3, 5...``) -> оценка по числу свободных мест для купе и
+    плацкарта ``(seats + 1) // 2``. Для остальных типов вагонов - 0.
+    """
+    total = max(0, int(seats))
+    if total <= 0:
+        return 0
+    explicit = _first_int(car, LOWER_SEAT_KEYS)
+    if explicit is not None:
+        return max(0, min(total, explicit))
+    if seat_numbers:
+        lower = sum(1 for number in seat_numbers if number % 2 == 1)
+        return min(total, lower)
+    if car_type in LOWER_BERTH_CAR_TYPES:
+        return min(total, (total + 1) // 2)
+    return 0
+
+
 def parse_prices_payload(payload: Any, *, travel_date: date) -> list[TrainOffer]:
     """Нормализует ответ поиска билетов РЖД в список :class:`TrainOffer`.
 
@@ -742,9 +825,12 @@ def parse_prices_payload(payload: Any, *, travel_date: date) -> list[TrainOffer]
             )
             if car_type is None:
                 continue
+            seat_numbers = extract_seat_numbers(car)
             seats = _first_int(
                 car, ("freeSeats", "FreeSeats", "seats", "Seats", "freeSeatsCount")
             )
+            if seats is None and seat_numbers:
+                seats = len(seat_numbers)
             if seats is None:
                 continue
             price = _first_number(
@@ -758,6 +844,9 @@ def parse_prices_payload(payload: Any, *, travel_date: date) -> list[TrainOffer]
                     seats_available=max(0, seats),
                     price_rub=price,
                     booking_url=booking_url,
+                    lower_seats_available=count_lower_seats(
+                        car, car_type, seats, seat_numbers=seat_numbers
+                    ),
                 )
             )
     return offers
@@ -778,10 +867,28 @@ def offer_matches(offer: TrainOffer, rule: WatchRule) -> bool:
     return True
 
 
-def select_offers(offers: Sequence[TrainOffer], rule: WatchRule) -> list[TrainOffer]:
-    """Отфильтрованные предложения по правилу: сначала самые дешёвые."""
+def select_offers(
+    offers: Sequence[TrainOffer],
+    rule: WatchRule,
+    *,
+    prefer_lower_berth: bool = False,
+) -> list[TrainOffer]:
+    """Отфильтрованные предложения по правилу.
+
+    Без ``prefer_lower_berth`` - сначала самые дешёвые; с ним - сначала
+    предложения с нижними полками, внутри группы - по цене.
+    """
     matched = [offer for offer in offers if offer_matches(offer, rule)]
-    matched.sort(key=lambda offer: (offer.price_rub is None, offer.price_rub or 0.0))
+    if prefer_lower_berth:
+        matched.sort(
+            key=lambda offer: (
+                offer.lower_seats_available <= 0,
+                offer.price_rub is None,
+                offer.price_rub or 0.0,
+            )
+        )
+    else:
+        matched.sort(key=lambda offer: (offer.price_rub is None, offer.price_rub or 0.0))
     return matched
 
 
@@ -799,7 +906,7 @@ def format_offer_message(
         price = f"{offer.price_rub:g} RUB" if offer.price_rub is not None else "цена н/д"
         lines.append(
             f"- поезд {offer.train_number or '?'}, {offer.car_type}: "
-            f"мест {offer.seats_available}, {price}"
+            f"мест {offer.seats_available} (нижних мест {offer.lower_seats_available}), {price}"
         )
         if offer.booking_url:
             lines.append(f"  {offer.booking_url}")
@@ -1181,6 +1288,7 @@ class RzhdGateway:
                 "window_status": window.status,
                 "sales_open_date": window.sales_open_date.isoformat(),
                 "seats_available": offer.seats_available,
+                "lower_seats_available": offer.lower_seats_available,
                 "price_rub": offer.price_rub,
             },
             ensure_ascii=False,
@@ -1277,7 +1385,9 @@ class RzhdWatcher:
                 continue
             summary["watchable"] += 1
             offers = await self._search(rule)
-            matched = select_offers(offers, rule)
+            matched = select_offers(
+                offers, rule, prefer_lower_berth=self._settings.prefer_lower_berth
+            )
             fresh: list[TrainOffer] = []
             notified_ids: list[int] = []
             for offer in matched:
@@ -1462,6 +1572,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="monitoring label: reason of the trip (dashboard card)",
     )
+    parser.add_argument(
+        "--prefer-lower-berth",
+        dest="prefer_lower_berth",
+        action="store_true",
+        help="prioritize offers with lower berths (odd seats 1, 3, 5... in coupe/platzkart)",
+    )
     return parser
 
 
@@ -1484,6 +1600,8 @@ def monitoring_labels(args: argparse.Namespace) -> dict[str, Any]:
         labels["car_types"] = list(parse_car_types(car_types, field_name="--car-types"))
     if purpose:
         labels["purpose"] = purpose
+    if bool(getattr(args, "prefer_lower_berth", False)):
+        labels["prefer_lower_berth"] = True
     return labels
 
 
@@ -1495,6 +1613,8 @@ async def run(args: argparse.Namespace) -> int:
         log("rzhd_watcher выключен в конфиге (enabled=false) - выходим")
         emit_event("rzhd_watcher", "skipped", reason="worker_disabled")
         return EXIT_OK
+    if bool(getattr(args, "prefer_lower_berth", False)) and not settings.prefer_lower_berth:
+        settings = replace(settings, prefer_lower_berth=True)
     today = datetime.now(tz=MSK_FALLBACK).date()
     if args.dry_run:
         emit_event(
@@ -1506,6 +1626,7 @@ async def run(args: argparse.Namespace) -> int:
             telegram_credentials="set" if all(telegram_credentials()) else "missing",
             db_dsn_env=settings.dsn_env,
             db_dsn="set" if os.environ.get(settings.dsn_env, "").strip() else "missing",
+            prefer_lower_berth=settings.prefer_lower_berth,
             monitoring=monitoring_labels(args),
             rules=describe_rules(settings.manual_rules, today=today),
         )
