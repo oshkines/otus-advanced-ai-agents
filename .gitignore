@@ -8,6 +8,8 @@ __pycache__/
 .env
 .env.*
 !.env.example
+# Kill Switch фоновых агентов (локальный файл-переключатель, см. .clinerules/security.md §3)
+.agent-stop
 # Копии секретов с суффиксом в имени («.env копия», «копия.env.bak» и т.п.)
 *копия.env*
 data/

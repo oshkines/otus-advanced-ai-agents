@@ -1,0 +1,3 @@
+# Bash-скрипты храним с LF: на ubuntu-раннерах GitHub Actions они исполняются напрямую
+# (`scripts/run_bg_goal.sh`), а CRLF в шебанге/строках ломает запуск.
+*.sh text eol=lf
