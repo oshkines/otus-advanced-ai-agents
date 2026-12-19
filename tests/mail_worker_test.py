@@ -422,6 +422,7 @@ def make_settings(
     limits: mw.Limits | None = None,
     reconnect: mw.ReconnectSettings | None = None,
     enabled: bool = True,
+    allow_move_or_delete: bool = False,
 ) -> mw.Settings:
     """Собирает ``Settings`` напрямую, без чтения файла конфигурации."""
     return mw.Settings(
@@ -433,6 +434,7 @@ def make_settings(
         reconnect=reconnect
         or mw.ReconnectSettings(initial_delay_sec=0.01, max_delay_sec=0.04, backoff_factor=1.5),
         providers=(provider or make_provider(),),
+        allow_move_or_delete=allow_move_or_delete,
     )
 
 
@@ -1226,17 +1228,29 @@ async def test_valuable_spam_flow() -> None:
     )
     check("valuable: ai model recorded", gateway.emails[0].ai_model == "deepseek-chat")
     check("valuable: spam saved", len(gateway.valuable) == 1)
-    spam_email_id, spam_record = gateway.valuable[0]
+    _spam_email_id, spam_record = gateway.valuable[0]
     check("valuable: spam tag", spam_record.spam_tag == "promo")
     check("valuable: spam url", spam_record.spam_url == "https://shop.test/sale")
     check("valuable: summary", "SALE50" in (spam_record.summary or ""))
-    check("valuable: db mark deleted", gateway.deleted == [spam_email_id])
+    # По умолчанию (allow_move_or_delete=false) письмо не удаляется и не переносится:
+    # в ящике только \Seen, запись остаётся classified и с реальной папкой IMAP.
+    check("valuable: db mark deleted off by default", gateway.deleted == [])
     check(
-        "valuable: imap deleted flag",
-        ("store", ("1", "+FLAGS", "(\\Deleted)")) in imap.calls,
+        "valuable: no imap deleted flag",
+        not any("Deleted" in str(args) for name, args in imap.calls if name == "store"),
+        imap.calls,
+    )
+    check(
+        "valuable: only seen flag on store",
+        [args for name, args in imap.calls if name == "store"] == [("1", "+FLAGS", r"(\Seen)")],
         imap.calls,
     )
     check("valuable: seen marked", imap.seen == ["1"])
+    check("valuable: folder name recorded", gateway.emails[0].folder_name == "INBOX")
+    check(
+        "valuable: no expunge/move/copy",
+        not any(name in {"expunge", "move", "copy"} for name in imap.command_names()),
+    )
     payload = notifier.payloads[0]
     check("valuable: action", payload["action"] == "spam_valuable")
     check("valuable: payload tag", payload["spam_tag"] == "promo")
@@ -1267,6 +1281,27 @@ async def test_valuable_spam_flow() -> None:
     )
     check("valuable db down: flagged", notifier2.payloads[0].get("db_unavailable") is True)
     check("valuable db down: seen", imap2.seen == ["1"])
+
+    # Явное allow_move_or_delete=true возвращает прежнюю пометку \Deleted (легаси).
+    legacy_imap = FakeImap(
+        single_message(sender="Shop <promo@shop.test>", subject="SALE", body="SALE 50%")
+    )
+    legacy_gateway = FakeGateway(accounts=[account])
+    legacy_worker = make_worker(
+        make_settings(provider=provider, allow_move_or_delete=True),
+        legacy_imap,
+        notifier=FakeNotifier(),
+        classifier=valuable_classifier,
+        gateway=legacy_gateway,
+    )
+    with quiet():
+        await legacy_worker.poll_once(legacy_imap)
+    check(
+        "valuable legacy: imap deleted flag",
+        ("store", ("1", "+FLAGS", "(\\Deleted)")) in legacy_imap.calls,
+        legacy_imap.calls,
+    )
+    check("valuable legacy: db mark deleted", legacy_gateway.deleted == [1])
 
 
 async def test_folder_sync() -> None:
@@ -1561,6 +1596,8 @@ def test_artifacts() -> None:
 
     raw_config = (PROJECT_ROOT / "config" / "orchestrator.json").read_bytes().decode("utf-8-sig")
     check("config: ascii only", re.search("[\u0400-\u04FF]", raw_config) is None)
+    check("config: depth limit set", '"max_age_days": 30' in raw_config)
+    check("config: delete forbidden", '"allow_move_or_delete": false' in raw_config)
     config = json.loads(raw_config)
     workers = [worker for worker in config["workers"] if worker.get("id") == "mail_worker"]
     check("config: mail_worker declared", len(workers) == 1)

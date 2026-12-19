@@ -61,6 +61,8 @@
         "max_delay_sec": 300,
         "backoff_factor": 1.7
       },
+      "max_age_days": 30,
+      "allow_move_or_delete": false,
       "providers": [
         {
           "id": "primary",
