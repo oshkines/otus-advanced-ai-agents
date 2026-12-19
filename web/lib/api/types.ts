@@ -47,6 +47,23 @@ export interface HealthResponse {
   readonly ai: AiProviderHealth;
 }
 
+/** §3.2 — разбивка сводки по одному почтовому ящику (`mail.by_account`, CONTRACT.md §A-5). */
+export interface MailAccountSummary {
+  readonly account_id: number;
+  readonly account_email: string;
+  readonly folders_synced: number;
+  /** `is_selectable = TRUE` — папки в наблюдении. */
+  readonly folders_watched: number;
+  /** Флаг `NAV_SCAN:SKIP`. */
+  readonly folders_skipped: number;
+  readonly emails_total: number;
+  /** `status = 'new'`. */
+  readonly emails_new: number;
+  /** `status = 'classified'`. */
+  readonly emails_classified: number;
+  readonly last_sync_at: string | null;
+}
+
 /** §3.2 — агрегаты канала Email. */
 export interface MailSummary {
   readonly accounts: number;
@@ -57,6 +74,11 @@ export interface MailSummary {
   readonly emails_new: number;
   readonly emails_classified: number;
   readonly last_sync_at: string | null;
+  /**
+   * Разбивка по ящикам (CONTRACT.md §A-5). Поле **опционально**: старый API
+   * его не отдаёт, и блок статуса ящиков тогда строится из папок, а не падает.
+   */
+  readonly by_account?: readonly MailAccountSummary[];
 }
 
 /** §3.2 — частота тега полезного спама. */
@@ -126,6 +148,12 @@ export interface DashboardSummary {
 export interface MailFolder {
   readonly id: number;
   readonly account_id: number;
+  /**
+   * Адрес ящика-владельца (`JOIN mail_accounts`, CONTRACT.md §A-3). Поле
+   * **опционально**: старый API его не отдаёт — тогда бейдж папки показывает
+   * фолбэк `#<account_id>`, а фильтр работает по `account_id`.
+   */
+  readonly account_email?: string | null;
   readonly name: string;
   readonly raw_name: string | null;
   readonly special_use: string | null;
@@ -139,6 +167,36 @@ export interface MailFolder {
 /** §3.3 — `GET /api/v1/mail/folders`. */
 export interface MailFolderList {
   readonly items: readonly MailFolder[];
+  readonly total: number;
+}
+
+/**
+ * Почтовый ящик для дашборда (`GET /api/v1/mail/accounts`, CONTRACT.md §A-2).
+ *
+ * `password_env_key` / `username_env_key` — **имена** переменных окружения,
+ * а не значения: пароль не покидает процесс API (`has_credentials` считается
+ * на сервере, CONTRACT.md §7 R-05).
+ */
+export interface MailAccountItem {
+  readonly id: number;
+  /** Адрес всегда в lower-case, как в `mail_accounts`. */
+  readonly email: string;
+  readonly label: string;
+  readonly imap_host: string;
+  readonly imap_port: number;
+  readonly is_active: boolean;
+  readonly last_sync_at: string | null;
+  /** Обрезан до 500 символов на сервере, без секретов. */
+  readonly last_error: string | null;
+  readonly folders_synced: number;
+  readonly password_env_key: string;
+  readonly username_env_key: string | null;
+  readonly has_credentials: boolean;
+}
+
+/** `GET /api/v1/mail/accounts` — сортировка `ORDER BY id`. */
+export interface MailAccountList {
+  readonly items: readonly MailAccountItem[];
   readonly total: number;
 }
 
@@ -163,6 +221,11 @@ export interface MailFolderSyncResult {
 export interface EmailItem {
   readonly id: number;
   readonly account_id: number;
+  /**
+   * Адрес ящика-получателя (`LEFT JOIN mail_accounts`, CONTRACT.md §A-4).
+   * Поле **опционально** — совместимость со старым API без `account_email`.
+   */
+  readonly account_email?: string | null;
   readonly folder_id: number | null;
   readonly folder_name: string | null;
   readonly message_id: string | null;

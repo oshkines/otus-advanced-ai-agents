@@ -7,6 +7,7 @@ import { BentoGrid } from "@/components/bento/BentoGrid";
 import { Metric } from "@/components/bento/Metric";
 import { MailFolderChips } from "@/components/cards/MailFolderChips";
 import { EmailFeed } from "@/components/email/EmailFeed";
+import { MailAccountsCard } from "@/components/email/MailAccountsCard";
 import { MailFoldersSyncButton } from "@/components/email/MailFoldersSyncButton";
 import { SectionHeader } from "@/components/layout/SectionHeader";
 import { ApiStatusBadge } from "@/components/states/ApiStatusBadge";
@@ -14,11 +15,19 @@ import {
   describeApiFailure,
   fetchDashboardSummary,
   fetchEmails,
+  fetchMailAccounts,
   fetchMailFolders,
   getApiBaseUrl,
 } from "@/lib/api/client";
 import type { AiCategory, EmailStatus } from "@/lib/api/types";
 import { cn } from "@/lib/cn";
+import {
+  collectAccountEmails,
+  filterFoldersByAccount,
+  normalizeAccountParam,
+  resolveAccountId,
+  withActiveAccount,
+} from "@/lib/email/mailbox";
 import { formatNumber, formatTimestamp } from "@/lib/format";
 import { describeSchedule, findSection } from "@/lib/orchestrator/derive";
 import { loadDashboardSnapshot } from "@/lib/orchestrator/snapshot";
@@ -46,7 +55,10 @@ const EMAIL_CATEGORIES: readonly AiCategory[] = [
 ];
 
 interface EmailPageProps {
-  /** Фильтры ленты задаются URL: `?status=new`, `?category=VACANCY`. */
+  /**
+   * Фильтры задаются URL: `?status=new`, `?category=VACANCY`, `?account=<email>`
+   * (ящик — CONTRACT.md §Б-2; без параметра — «Все ящики»).
+   */
   readonly searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }
 
@@ -76,34 +88,76 @@ function parseEmailCategory(value: string | null): AiCategory | null {
 }
 
 /**
- * Канал Email: живые счётчики `dashboard/summary`, папки `mail/folders` и
- * лента писем из PostgreSQL (`GET /api/v1/emails`, таблица `emails`).
+ * Канал Email: живые счётчики `dashboard/summary`, ящики `mail/accounts`, папки
+ * `mail/folders` и лента писем из PostgreSQL (`GET /api/v1/emails`).
  *
- * Счётчики вверху работают фильтрами ленты: клик ведёт на `/email?status=new`
- * или `/email?status=classified`, «Всего писем» сбрасывает фильтр. Данные
- * берутся из БД без MOCK-подмены: при недоступном API видна причина сбоя.
+ * Фильтры живут в URL (CONTRACT.md §7 R-03): счётчики вверху ведут на
+ * `/email?status=new` / `/email?status=classified`, переключатель ящиков — на
+ * `/email?account=<email>`, «Всего писем» и «сбросить фильтр» возвращают
+ * `/email`. Неизвестный или невалидный `account` игнорируется — страница
+ * остаётся в состоянии «Все ящики» и не падает.
+ *
+ * Фильтр по ящику сужает папки и ленту писем; счётчики сводки (`mail`) остаются
+ * общими по всем ящикам — подписи карточек это прямо говорят. Данные берутся
+ * из БД без MOCK-подмены: при недоступном API видна причина сбоя, а отсутствие
+ * новой ручки `/mail/accounts` (404/503) не роняет страницу.
  */
 export default async function EmailPage({ searchParams }: EmailPageProps): Promise<ReactElement> {
   const params = (await searchParams) ?? {};
   const statusFilter = parseEmailStatus(readParam(params, "status"));
   const categoryFilter = parseEmailCategory(readParam(params, "category"));
+  /* Нормализация в lower-case + валидация шаблоном бэкенда; мусор → «Все ящики». */
+  const accountFilter = normalizeAccountParam(readParam(params, "account"));
 
-  const [snapshot, dashboardResult, foldersResult, emailsResult] = await Promise.all([
-    loadDashboardSnapshot(),
-    fetchDashboardSummary(),
-    fetchMailFolders(),
-    fetchEmails({
-      limit: EMAIL_FEED_LIMIT,
-      status: statusFilter ?? undefined,
-      category: categoryFilter ?? undefined,
-    }),
-  ]);
+  const [snapshot, dashboardResult, foldersResult, emailsResult, accountsResult] =
+    await Promise.all([
+      loadDashboardSnapshot(),
+      fetchDashboardSummary(),
+      fetchMailFolders({ accountEmail: accountFilter ?? undefined }),
+      fetchEmails({
+        limit: EMAIL_FEED_LIMIT,
+        status: statusFilter ?? undefined,
+        category: categoryFilter ?? undefined,
+        accountEmail: accountFilter ?? undefined,
+      }),
+      fetchMailAccounts(),
+    ]);
 
   const section = findSection(snapshot.nav, "email");
   const mail = dashboardResult.ok ? dashboardResult.data.mail : null;
   const spam = dashboardResult.ok ? dashboardResult.data.valuable_spam : null;
-  const folders = foldersResult.ok ? foldersResult.data : null;
+  /* `by_account` — опциональное поле сводки: старый API его не отдаёт. */
+  const byAccount = mail?.by_account ?? null;
+  const accounts = accountsResult.ok ? accountsResult.data : null;
+  const foldersAll = foldersResult.ok ? foldersResult.data : null;
   const emails = emailsResult.ok ? emailsResult.data.items : [];
+
+  /*
+   * Папки приходят уже отфильтрованными бэкендом (`account_email`), клиентский
+   * фильтр — страховка для старого API: сравнивает `account_email`, а при его
+   * отсутствии фолбэк по `account_id` из `GET /mail/accounts` (CONTRACT.md §Б-5).
+   */
+  const accountId = resolveAccountId(accounts?.items ?? [], accountFilter);
+  const folders =
+    foldersAll === null
+      ? null
+      : {
+          items: filterFoldersByAccount(foldersAll.items, accountFilter, accountId),
+          total: foldersAll.total,
+        };
+  /*
+   * Список пунктов переключателя: адреса из `accounts` → `mail.by_account` →
+   * папки, плюс активный из URL (чтобы выбранный ящик не «исчезал» из UI).
+   */
+  const filterAccounts = withActiveAccount(
+    collectAccountEmails({ accounts, summary: byAccount, folders: foldersAll }),
+    accountFilter,
+  );
+  /* Новая ручка `/mail/accounts` не входит в общий статус API: её отказ
+   * показывает сама карточка (graceful fallback, CONTRACT.md §Б-4). */
+  const accountsFailure = accountsResult.ok
+    ? null
+    : describeApiFailure(accountsResult.error);
 
   const apiOnline = dashboardResult.ok && foldersResult.ok && emailsResult.ok;
   const apiDetail = dashboardResult.ok
@@ -117,7 +171,9 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
   /* Расписание берём из конфига: у канала свой cron (email_watcher — каждые 10 мин). */
   const schedule = section?.workers.find((worker) => worker.schedule !== null)?.schedule ?? null;
   const scheduleText = describeSchedule(schedule);
-  const feedFiltered = statusFilter !== null || categoryFilter !== null;
+  /* Фильтр по ящику тоже сужает ленту — значит, «сбросить фильтр» нужен и по нему. */
+  const feedFiltered =
+    statusFilter !== null || categoryFilter !== null || accountFilter !== null;
 
   return (
     <>
@@ -125,14 +181,14 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
         section={section}
         generatedAtIso={snapshot.generatedAtIso}
         title="Email"
-        description="Письма и папки ящика oshkines@mail.ru: живые счётчики PostgreSQL и AI-классификация"
+        description="Письма и папки всех подключённых ящиков (mail_accounts): живые счётчики PostgreSQL, AI-классификация и фильтр по ящику"
         banner={<ApiStatusBadge online={apiOnline} detail={apiDetail} />}
       />
 
       <BentoGrid>
         <BentoCard
           title="Всего писем"
-          subtitle={feedFiltered ? "клик — сбросить фильтр" : "вся лента · таблица emails"}
+          subtitle={feedFiltered ? "клик — сбросить фильтр" : "все ящики · таблица emails"}
           href="/email"
           className={cn(
             "col-span-6 md:col-span-6 lg:col-span-3",
@@ -143,12 +199,12 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
           <p className="text-3xl font-semibold">
             {mail === null ? "—" : formatNumber(mail.emails_total)}
           </p>
-          <p className="mt-1 text-xs text-muted">PostgreSQL · таблица emails</p>
+          <p className="mt-1 text-xs text-muted">PostgreSQL · все ящики</p>
         </BentoCard>
 
         <BentoCard
           title="Новые"
-          subtitle="клик — фильтр ленты status=new"
+          subtitle="все ящики · клик — фильтр ленты status=new"
           href="/email?status=new"
           className={cn(
             "col-span-6 md:col-span-6 lg:col-span-3",
@@ -164,7 +220,7 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
 
         <BentoCard
           title="Классифицировано"
-          subtitle="клик — фильтр ленты status=classified"
+          subtitle="все ящики · клик — фильтр ленты status=classified"
           href="/email?status=classified"
           className={cn(
             "col-span-6 md:col-span-6 lg:col-span-3",
@@ -187,7 +243,10 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
           <p className="text-3xl font-semibold text-primary">
             {folders === null ? "—" : folders.total}
           </p>
-          <p className="mt-1 text-xs text-muted">IMAP-папок в PostgreSQL</p>
+          <p className="mt-1 text-xs text-muted">
+            IMAP-папок в PostgreSQL ·{" "}
+            <span data-testid="email-folders-account">{accountFilter ?? "все ящики"}</span>
+          </p>
           <div className="mt-2">
             <Metric
               label="В наблюдении"
@@ -264,17 +323,43 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
           )}
         </BentoCard>
 
+        <MailAccountsCard
+          accounts={accounts}
+          accountsFailure={accountsFailure}
+          byAccount={byAccount}
+          folders={foldersAll}
+          filterAccounts={filterAccounts}
+          activeAccount={accountFilter}
+          statusFilter={statusFilter}
+          categoryFilter={categoryFilter}
+        />
+
         <BentoCard
           title="Папки IMAP"
           subtitle={
             folders === null
               ? "mail/folders недоступен"
-              : `GET /api/v1/mail/folders · ${folders.total}`
+              : `GET /api/v1/mail/folders${
+                  accountFilter === null ? "" : `?account_email=${accountFilter}`
+                } · ${folders.total}`
           }
           className="col-span-12"
           testId="email-folders-list-card"
         >
-          <MailFolderChips folders={folders} className="max-h-64" />
+          <MailFolderChips
+            folders={folders}
+            className="max-h-64"
+            emptyText={
+              accountFilter === null
+                ? undefined
+                : "Список папок недоступен: FastAPI не ответил. Фильтр по ящику сохранён в URL."
+            }
+            emptyItemsText={
+              accountFilter === null
+                ? undefined
+                : `У ящика ${accountFilter} папок нет: нажмите «сбросить фильтр» или синхронизируйте папки.`
+            }
+          />
         </BentoCard>
 
         <BentoCard
@@ -291,6 +376,7 @@ export default async function EmailPage({ searchParams }: EmailPageProps): Promi
             <span className="rounded-full border border-line bg-canvas/60 px-2 py-0.5 font-mono">
               фильтр: {statusFilter === null ? "все письма" : `status=${statusFilter}`}
               {categoryFilter === null ? "" : ` · category=${categoryFilter}`}
+              {accountFilter === null ? "" : ` · account=${accountFilter}`}
             </span>
             {feedFiltered ? (
               <Link
